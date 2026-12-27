@@ -956,8 +956,7 @@ function shelfSubtitle(tracks) {
       if (artists.length >= 2) break;
     }
   }
-  const summary = artists.join(' / ');
-  return summary ? `${summary} · ${tracks.length}` : `${tracks.length}`;
+  return artists.join(' / ');
 }
 
 export async function home() {
@@ -1006,16 +1005,17 @@ export async function home() {
     });
   }
   if (songShelvesRes.length) {
-    const shelfLinks = songShelvesRes.slice(0, 5).map(shelf => {
+    const shelfPlaylists = songShelvesRes.slice(0, 5).map(shelf => {
       const cover = shelf.tracks.find(tr => tr.album?.imageUrl)?.album?.imageUrl || recPlaylistsRes[0]?.imageUrl || '';
       return {
-        title: shelf.title,
-        subtitle: shelfSubtitle(shelf.tracks),
+        id: `shelf:${shelf.key}`,
+        name: shelf.title,
         imageUrl: cover,
-        page: `shelf:${shelf.key}`,
+        owner: shelfSubtitle(shelf.tracks),
+        trackCount: shelf.tracks.length,
       };
     });
-    sections.push({ title: translate('Recommended Songs'), links: shelfLinks });
+    sections.push({ title: translate('Recommended Songs'), playlists: shelfPlaylists });
   }
   if (recPlaylistsRes.length) {
     sections.push({
@@ -1513,6 +1513,7 @@ export const addToPlaylist = qqLibrary.addToPlaylist;
 export const removeFromPlaylist = qqLibrary.removeFromPlaylist;
 
 export async function playlist({ id }) {
-  if (String(id).startsWith('chart:') || !qqReadSession()) return qqBrowse.playlist({ id });
+  const key = String(id);
+  if (key.startsWith('chart:') || key.startsWith('shelf:') || !qqReadSession()) return qqBrowse.playlist({ id });
   return qqLibrary.playlist({ id });
 }

@@ -933,8 +933,47 @@ export function createBrowse({
     return { id: String(id), name: title, imageUrl, description, owner, trackCount, tracks };
   }
 
+  function shelfDescription(tracks) {
+    const names = [];
+    const seen = new Set();
+    for (const tr of tracks) {
+      const artist = tr.artists?.[0]?.name;
+      if (artist && !seen.has(artist)) {
+        seen.add(artist);
+        names.push(artist);
+        if (names.length >= 6) break;
+      }
+    }
+    return names.join(' / ');
+  }
+
+  async function resolveShelf(key) {
+    let shelf = shelfCache.get(key);
+    if (!shelf) {
+      await recommendedSongShelves().catch(() => []);
+      shelf = shelfCache.get(key);
+    }
+    if (!shelf) unavailable('Recommendation list expired');
+    return shelf;
+  }
+
   async function playlist({ id }) {
     id = idOf(id);
+    if (id.startsWith('shelf:')) {
+      const shelf = await resolveShelf(id.slice(6));
+      const cover = shelf.tracks.find(tr => tr.album?.imageUrl)?.album?.imageUrl || '';
+      return {
+        id,
+        name: shelf.title,
+        imageUrl: cover,
+        owner: t('Recommended Songs'),
+        description: shelfDescription(shelf.tracks),
+        trackCount: shelf.tracks.length,
+        mine: true,
+        fixed: true,
+        tracks: shelf.tracks,
+      };
+    }
     if (id.startsWith('chart:')) {
       const topid = id.slice(6);
       if (!/^[1-9]\d*$/.test(topid) || !Number.isSafeInteger(Number(topid))) unavailable('Invalid chart ID');
@@ -949,6 +988,8 @@ export function createBrowse({
         imageUrl: upgradeCover(info.headPicUrl || info.frontPicUrl || ''),
         description: info.intro || '',
         trackCount: Number(info.totalNum) || tracks.length,
+        mine: true,
+        fixed: true,
         tracks,
       };
     }

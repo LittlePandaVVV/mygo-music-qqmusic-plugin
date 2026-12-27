@@ -299,11 +299,12 @@ test('signed-in home deduplicates Daily 30, renders song shelves as cover cards,
   const page = await plugin.home();
   assert.equal(page.sections[0].title, 'Daily Picks');
   assert.equal(page.sections[0].tracks[0].id, 'DAILY1');
-  // Duplicate-title shelves across pages are merged instead of showing duplicate cards, placed above Recommended for You.
+  // Duplicate-title shelves across pages are merged and rendered as playable virtual playlists above Recommended for You.
   assert.equal(page.sections[1].title, 'Recommended Songs');
-  assert.deepEqual(page.sections[1].links.map(l => l.title), ['Based on Jay', 'Night Drive Pop']);
-  assert.match(page.sections[1].links[0].imageUrl, /T002R500x500M000AL10\.jpg/);
-  assert.equal(page.sections[1].links[0].page, 'shelf:0');
+  assert.deepEqual(page.sections[1].playlists.map(p => p.name), ['Based on Jay', 'Night Drive Pop']);
+  assert.match(page.sections[1].playlists[0].imageUrl, /T002R500x500M000AL10\.jpg/);
+  assert.equal(page.sections[1].playlists[0].id, 'shelf:0');
+  assert.equal(page.sections[1].playlists[0].trackCount, 7);
   // Daily 30 (subtype 510) is excluded because Daily Picks hero card already shows it;
   // Featured Playlists & Charts are omitted from signed-in Home (already in sidebar).
   assert.equal(page.sections[2].title, 'Recommended for You');
@@ -311,8 +312,16 @@ test('signed-in home deduplicates Daily 30, renders song shelves as cover cards,
   assert.equal(page.sections[2].morePage, 'square');
   assert.equal(page.sections.length, 3);
 
-  // Opening shelf:0 returns all 7 merged deduplicated tracks from cache without extra requests.
+  // Opening shelf:0 via playlist() returns a native Play/Shuffle playlist view (mine+fixed hides invalid Save button) from cache.
   calls = [];
+  const shelfPl = await plugin.playlist({ id: 'shelf:0' });
+  assert.equal(shelfPl.name, 'Based on Jay');
+  assert.equal(shelfPl.mine, true);
+  assert.equal(shelfPl.fixed, true);
+  assert.equal(shelfPl.tracks.length, 7);
+  assert.equal(calls.length, 0);
+
+  // Legacy browse({ page: 'shelf:0' }) also continues to resolve from cache.
   const shelfPage = await plugin.browse({ page: 'shelf:0' });
   assert.equal(shelfPage.title, 'Based on Jay');
   assert.equal(shelfPage.sections[0].tracks.length, 7);
