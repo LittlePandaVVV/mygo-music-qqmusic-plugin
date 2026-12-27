@@ -16,7 +16,7 @@ const qq = { musicid: '12345', musickey: 'Q_H_L_test', loginType: 2 };
 beforeEach(() => { storage.clear(); calls = []; reply = ok({ nick: "Listener", headurl: "https://example.com/avatar" }); });
 
 test("QQ login validates, persists and authenticates requests", async () => {
-  assert.deepEqual(await auth.qqFinishSignIn(qq), { id: "12345", name: "Listener", imageUrl: "https://example.com/avatar" });
+  assert.deepEqual(await auth.qqFinishSignIn(qq), { id: "12345", name: "Listener", imageUrl: "https://example.com/avatar", page: "me" });
   assert.deepEqual(auth.qqReadSession(), { musicid: "12345", musickey: "Q_H_L_test", loginType: 2 });
   const request = JSON.parse(calls[0].options.body);
   assert.equal(request.comm.authst, "Q_H_L_test");

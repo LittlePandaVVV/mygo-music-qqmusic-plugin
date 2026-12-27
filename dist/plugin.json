@@ -1,9 +1,10 @@
 {
   "id": "qqmusic",
   "name": "QQ Music",
-  "version": "0.3.0",
-  "minAppVersion": "0.1.8",
+  "version": "0.4.0",
+  "minAppVersion": "0.1.23",
   "main": "index.js",
+  "icon": "icon.png",
   "playback": "stream",
   "permissions": {
     "network": [
@@ -11,6 +12,9 @@
       "c.y.qq.com",
       "c6.y.qq.com",
       "y.qq.com",
+      "*.stream.qqmusic.qq.com",
+      "*.qqmusic.qq.com",
+      "*.tc.qq.com",
       "xui.ptlogin2.qq.com",
       "ssl.ptlogin2.graph.qq.com",
       "graph.qq.com",
@@ -23,11 +27,11 @@
     {
       "key": "loginMethod",
       "label": "Login method",
-      "help": "Enter QQ or WeChat. Leave empty for QQ.",
-      "helpForText": true,
+      "type": "select",
+      "help": "Choose QQ or WeChat QR sign-in. On older apps, enter qq or wechat.",
       "options": [
         {
-          "value": "qq",
+          "value": "",
           "label": "QQ"
         },
         {
@@ -42,8 +46,8 @@
       "builtin": "home"
     },
     {
-      "title": "Featured Playlists",
-      "page": "playlists",
+      "title": "Playlist Square",
+      "page": "square",
       "icon": "playlist"
     },
     {
@@ -52,10 +56,12 @@
       "icon": "chart"
     },
     {
-      "builtin": "liked"
+      "builtin": "savedAlbums"
     },
     {
-      "builtin": "savedAlbums"
+      "title": "Purchased",
+      "page": "purchased",
+      "icon": "star"
     },
     {
       "builtin": "stations"

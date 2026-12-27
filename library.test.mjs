@@ -135,11 +135,13 @@ test('create and delete verify the account playlist listing', async () => {
 
 test('system playlist is not editable and inner errors are rejected', async () => {
   const { lib } = setup(method => {
-    if (method === 'GetPlaylistByUin') return { v_playlist: [{ ...own, dirId: 201 }, { ...own, tid: 901, dirId: 205 }] };
+    if (method === 'GetPlaylistByUin') return { v_playlist: [{ ...own, tid: 901, dirId: 205 }, { ...own, tid: 900, dirId: 201, dirName: '我喜欢' }] };
     if (method === 'CgiGetPlaylistFavInfo') return { v_list: [], hasmore: 0 };
     return { subcode: 5, songlist: [] };
   });
-  assert.deepEqual((await lib.playlists()).map(p => [p.id, p.mine]), [['901', false]]);
+  // dirId 201 (Liked Songs) is listed first under My Playlists as fixed (non-editable); other system lists stay non-mine.
+  assert.deepEqual((await lib.playlists()).map(p => [p.id, p.mine, Boolean(p.fixed)]), [['900', true, true], ['901', false, false]]);
+  await assert.rejects(lib.renamePlaylist({ id: '900', name: 'Nope' }), /ordinary/);
   await assert.rejects(lib.liked({}), /rejected/);
 });
 
@@ -218,7 +220,7 @@ test('playlists without dirType (current QQ response) are editable', async () =>
     if (method === 'AddSonglist') return ok;
     throw new Error(method);
   });
-  assert.deepEqual((await lib.playlists()).map(p => [p.id, p.mine]), [['900', true]]);
+  assert.deepEqual((await lib.playlists()).map(p => [p.id, p.mine, Boolean(p.fixed)]), [['901', true, true], ['900', true, false]]);
   assert.equal((await lib.createPlaylist({ name: 'Mine' })).id, '900');
   await lib.addToPlaylist({ id: '900', trackIds: ['song1'] });
 });

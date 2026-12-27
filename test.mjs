@@ -42,6 +42,7 @@ try {
 beforeEach(() => {
   calls = [];
   storage.clear();
+  plugin.clearMediaCaches();
   respond = () => { throw new Error('Unexpected fetch'); };
 });
 
@@ -248,13 +249,21 @@ test('integrated sign-in passes the authenticated session to the library', async
   assert.deepEqual(await plugin.isLiked({ ids: [mid] }), { [mid]: false });
 });
 
-test('comments use the anonymous endpoint even after signing in', async () => {
+test('comments use signed-in wk_v17 when signed in and fall back to anonymous on rejection', async () => {
   storage.set('qqmusic.auth.v1', { musicid: '12345', musickey: 'Q_test', loginType: 2 });
+  let commentCalls = 0;
   respond = (_url, init) => {
     const req = JSON.parse(init.body).req_0;
     if (req.method === 'get_song_detail_yqq') return response(envelope({ track_info: { mid, id: 42 } }));
+    if (req.method === 'GetHotCommentList') return response(envelope({ CommentList: { Total: 0, HasMore: 0, Comments: [] } }));
+    commentCalls++;
+    if (commentCalls === 1) {
+      assert.equal(init.headers.Cookie, 'uin=o12345; qm_keyst=Q_test; qqmusic_key=Q_test');
+      return response({ code: 0, req_0: { code: 104401, data: {} } });
+    }
     assert.equal(init.headers.Cookie, undefined);
     return response(envelope({ CommentList: { Total: 0, HasMore: 0, Comments: [] } }));
   };
   assert.deepEqual((await plugin.comments({ trackId: mid })).comments, []);
+  assert.equal(commentCalls, 2);
 });
