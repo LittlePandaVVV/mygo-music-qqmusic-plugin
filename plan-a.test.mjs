@@ -303,7 +303,11 @@ test('signed-in home deduplicates Daily 30, renders song shelves as cover cards,
   assert.equal(page.sections[1].title, 'Recommended Songs');
   assert.deepEqual(page.sections[1].playlists.map(p => p.name), ['Based on Jay', 'Night Drive Pop']);
   assert.match(page.sections[1].playlists[0].imageUrl, /T002R500x500M000AL10\.jpg/);
-  assert.equal(page.sections[1].playlists[0].id, 'shelf:0');
+  const firstShelfId = page.sections[1].playlists[0].id;
+  const secondShelfId = page.sections[1].playlists[1].id;
+  assert.match(firstShelfId, /^shelf:[0-9a-f]{16}$/);
+  assert.match(secondShelfId, /^shelf:[0-9a-f]{16}$/);
+  assert.notEqual(firstShelfId, secondShelfId);
   assert.equal(page.sections[1].playlists[0].trackCount, 7);
   // Daily 30 (subtype 510) is excluded because Daily Picks hero card already shows it;
   // Featured Playlists & Charts are omitted from signed-in Home (already in sidebar).
@@ -312,19 +316,296 @@ test('signed-in home deduplicates Daily 30, renders song shelves as cover cards,
   assert.equal(page.sections[2].morePage, 'square');
   assert.equal(page.sections.length, 3);
 
-  // Opening shelf:0 via playlist() returns a native Play/Shuffle playlist view (mine+fixed hides invalid Save button) from cache.
+  // Opening the shelf via playlist() returns a native Play/Shuffle playlist view (mine+fixed hides invalid Save button) from cache.
   calls = [];
-  const shelfPl = await plugin.playlist({ id: 'shelf:0' });
+  const shelfPl = await plugin.playlist({ id: firstShelfId });
   assert.equal(shelfPl.name, 'Based on Jay');
   assert.equal(shelfPl.mine, true);
   assert.equal(shelfPl.fixed, true);
   assert.equal(shelfPl.tracks.length, 7);
   assert.equal(calls.length, 0);
 
-  // Legacy browse({ page: 'shelf:0' }) also continues to resolve from cache.
-  const shelfPage = await plugin.browse({ page: 'shelf:0' });
+  // Legacy browse({ page: firstShelfId }) also continues to resolve from cache.
+  const shelfPage = await plugin.browse({ page: firstShelfId });
   assert.equal(shelfPage.title, 'Based on Jay');
   assert.equal(shelfPage.sections[0].tracks.length, 7);
+  assert.equal(calls.length, 0);
+});
+
+test('recommended song shelf cards never play the wrong playlist across reorder, cache clear, account switch, or concurrent refresh', async () => {
+  const acctA = { musicid: '11111', musickey: 'QA_key', loginType: 2, encryptUin: 'encA' };
+  const acctB = { musicid: '22222', musickey: 'QB_key', loginType: 2, encryptUin: 'encB' };
+  const mkSong = (id, mid, title) => ({
+    id, mid, title, interval: 180,
+    singer: [{ mid: `AR${id}`, name: `Artist ${id}` }],
+    album: { mid: `AL${id}`, name: `Album ${id}` },
+  });
+  const shelfReply = list => jsonRes(envelope({
+    retcode: 0,
+    load_mark: -1,
+    v_shelf: list.map(s => ({
+      id: 207,
+      title_content: s.title,
+      miscellany: { songList: s.ids.join(',') },
+      v_niche: [{ v_card: s.ids.map(id => ({ id: String(id), type: 200 })) }],
+    })),
+  }));
+
+  // 1. Recommendation reorder & replacement: old card IDs still resolve to their exact original playlists.
+  storage.set('qqmusic.auth.v1', acctA);
+  let feedCall = 0;
+  respond = (_url, init) => {
+    const body = JSON.parse(init.body);
+    const req = body.req_0;
+    if (req.method === 'uniform_get_Dissinfo') return jsonRes(envelope({ songlist: [] }));
+    if (req.method === 'get_recommend_feed') {
+      if (body.comm.platform !== 'wk_v17') return jsonRes(envelope({ retcode: 0, v_shelf: [] }));
+      feedCall++;
+      if (feedCall === 1) {
+        return shelfReply([
+          { title: 'Based on Jay', ids: [10, 11] },
+          { title: 'Night Drive', ids: [20, 21] },
+        ]);
+      }
+      if (feedCall === 2) {
+        // Reordered + same title with replaced songs
+        return shelfReply([
+          { title: 'Night Drive', ids: [20, 21] },
+          { title: 'Based on Jay', ids: [12, 13] },
+        ]);
+      }
+      return shelfReply([{ title: 'Totally New Jazz', ids: [90, 91] }]);
+    }
+    if (req.method === 'CgiGetTrackInfo') {
+      return jsonRes(envelope({ tracks: req.param.ids.map(id => mkSong(id, `S${id}`, `Song ${id}`)) }));
+    }
+    if (req.method === 'GetLoginUserInfo') {
+      return jsonRes(envelope({ info: { nick: `User ${body.comm.qq}` } }));
+    }
+    throw new Error(`Unexpected: ${req.method}`);
+  };
+
+  const home1 = await plugin.home();
+  const [jayOld, nightOld] = home1.sections[0].playlists;
+  const home2 = await plugin.home();
+  const [nightNew, jayNew] = home2.sections[0].playlists;
+
+  // Identical shelf keeps the same stable ID even after moving index; changed tracklist gets a distinct ID.
+  assert.equal(nightNew.id, nightOld.id);
+  assert.notEqual(jayNew.id, jayOld.id);
+
+  calls = [];
+  const jayOldPl = await plugin.playlist({ id: jayOld.id });
+  assert.equal(jayOldPl.name, 'Based on Jay');
+  assert.deepEqual(jayOldPl.tracks.map(t => t.id), ['S10', 'S11']);
+  const jayOldBrowse = await plugin.browse({ page: jayOld.id });
+  assert.equal(jayOldBrowse.title, 'Based on Jay');
+  assert.deepEqual(jayOldBrowse.sections[0].tracks.map(t => t.id), ['S10', 'S11']);
+  const jayNewPl = await plugin.playlist({ id: jayNew.id });
+  assert.deepEqual(jayNewPl.tracks.map(t => t.id), ['S12', 'S13']);
+  assert.equal(calls.length, 0);
+
+  // 2. Cache clear: old card expires cleanly instead of refetching and playing an unrelated recommendation list.
+  plugin.clearMediaCaches();
+  calls = [];
+  await assert.rejects(() => plugin.playlist({ id: jayOld.id }), { code: 'unavailable' });
+  await assert.rejects(() => plugin.browse({ page: jayOld.id }), { code: 'unavailable' });
+  await assert.rejects(() => plugin.playlist({ id: 'shelf:0' }), { code: 'unavailable' });
+  assert.equal(calls.length, 0);
+
+  // 3. Account switch (signOut + signIn, direct qqFinishSignIn, and credential revocation):
+  //    Account A's cards never resolve to Account B's shelves or leak Account A's cached shelves.
+  let userFeed = uin => (uin === '11111'
+    ? [{ title: 'Shared Title', ids: [101, 102] }]
+    : [{ title: 'Shared Title', ids: [101, 102] }]);
+  let rejectAuth = false;
+  respond = (_url, init) => {
+    const body = JSON.parse(init.body);
+    const req = body.req_0;
+    if (req.method === 'GetLoginUserInfo') {
+      if (rejectAuth) return jsonRes({ code: 0, req_0: { code: 104401, data: {} } });
+      return jsonRes(envelope({ info: { nick: `User ${body.comm.qq}` } }));
+    }
+    if (req.method === 'uniform_get_Dissinfo') return jsonRes(envelope({ songlist: [] }));
+    if (req.method === 'get_recommend_feed') {
+      if (body.comm.platform !== 'wk_v17') return jsonRes(envelope({ retcode: 0, v_shelf: [] }));
+      return shelfReply(userFeed(body.comm.qq));
+    }
+    if (req.method === 'CgiGetTrackInfo') {
+      return jsonRes(envelope({ tracks: req.param.ids.map(id => mkSong(id, `S${id}`, `Song ${id}`)) }));
+    }
+    throw new Error(`Unexpected: ${req.method}`);
+  };
+
+  await plugin.qqFinishSignIn(acctA);
+  const homeA = await plugin.home();
+  const cardA = homeA.sections[0].playlists[0];
+
+  // 3a. Direct qqFinishSignIn to Account B (without calling signOut first) invalidates Account A's shelf cache.
+  await plugin.qqFinishSignIn(acctB);
+  calls = [];
+  await assert.rejects(() => plugin.playlist({ id: cardA.id }), { code: 'unavailable' });
+  await assert.rejects(() => plugin.browse({ page: cardA.id }), { code: 'unavailable' });
+  assert.equal(calls.length, 0);
+
+  // Even when Account B loads Home with the exact same title and song IDs, its key is scoped to Account B.
+  const homeB = await plugin.home();
+  const cardB = homeB.sections[0].playlists[0];
+  assert.notEqual(cardB.id, cardA.id);
+  await assert.rejects(() => plugin.playlist({ id: cardA.id }), { code: 'unavailable' });
+  assert.deepEqual((await plugin.playlist({ id: cardB.id })).tracks.map(t => t.id), ['S101', 'S102']);
+
+  // 3b. signOut + signIn B also rejects Account A's card with zero refetches.
+  plugin.signOut();
+  await plugin.qqFinishSignIn(acctA);
+  const cardA2 = (await plugin.home()).sections[0].playlists[0];
+  plugin.signOut();
+  await plugin.qqFinishSignIn(acctB);
+  calls = [];
+  await assert.rejects(() => plugin.playlist({ id: cardA2.id }), { code: 'unavailable' });
+  assert.equal(calls.length, 0);
+
+  // 3c. Direct session swap in storage (bypassing signOut/qqFinishSignIn) is still blocked by owner check.
+  await plugin.qqFinishSignIn(acctA);
+  const cardA3 = (await plugin.home()).sections[0].playlists[0];
+  storage.set('qqmusic.auth.v1', acctB);
+  calls = [];
+  await assert.rejects(() => plugin.playlist({ id: cardA3.id }), { code: 'unavailable' });
+  await assert.rejects(() => plugin.browse({ page: cardA3.id }), { code: 'unavailable' });
+  assert.equal(calls.length, 0);
+
+  // 3d. Account credential revocation via account() also clears cached shelves.
+  await plugin.qqFinishSignIn(acctA);
+  const cardA4 = (await plugin.home()).sections[0].playlists[0];
+  rejectAuth = true;
+  assert.equal(await plugin.account(), null);
+  calls = [];
+  await assert.rejects(() => plugin.playlist({ id: cardA4.id }), { code: 'unavailable' });
+  assert.equal(calls.length, 0);
+  rejectAuth = false;
+
+  // 4. Concurrent refreshes:
+  // 4a. Slow older refresh finishing after a fast newer refresh does not overwrite the newer card's cache.
+  await plugin.qqFinishSignIn(acctA);
+  let markOldInFlight;
+  let releaseOld;
+  const oldInFlight = new Promise(resolve => { markOldInFlight = resolve; });
+  const oldGate = new Promise(resolve => { releaseOld = resolve; });
+  let concurrentFeed = 0;
+  respond = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    const req = body.req_0;
+    if (req.method === 'uniform_get_Dissinfo') return jsonRes(envelope({ songlist: [] }));
+    if (req.method === 'get_recommend_feed') {
+      if (body.comm.platform !== 'wk_v17') return jsonRes(envelope({ retcode: 0, v_shelf: [] }));
+      concurrentFeed++;
+      return shelfReply(concurrentFeed === 1
+        ? [{ title: 'Stale Old Mix', ids: [301, 302] }]
+        : [{ title: 'Fresh New Mix', ids: [401, 402] }]);
+    }
+    if (req.method === 'CgiGetTrackInfo') {
+      if (req.param.ids[0] === 301) {
+        markOldInFlight();
+        await oldGate;
+      }
+      return jsonRes(envelope({ tracks: req.param.ids.map(id => mkSong(id, `S${id}`, `Song ${id}`)) }));
+    }
+    if (req.method === 'GetLoginUserInfo') {
+      return jsonRes(envelope({ info: { nick: `User ${body.comm.qq}` } }));
+    }
+    throw new Error(`Unexpected: ${req.method}`);
+  };
+
+  const slowHomePromise = plugin.home();
+  await oldInFlight;
+  const fastHomePromise = plugin.home();
+  const fastHome = await fastHomePromise;
+  const freshCard = fastHome.sections[0].playlists[0];
+  releaseOld();
+  const slowHome = await slowHomePromise;
+  const staleCard = slowHome.sections[0].playlists[0];
+
+  calls = [];
+  const freshPl = await plugin.playlist({ id: freshCard.id });
+  assert.equal(freshPl.name, 'Fresh New Mix');
+  assert.deepEqual(freshPl.tracks.map(t => t.id), ['S401', 'S402']);
+  const stalePl = await plugin.playlist({ id: staleCard.id });
+  assert.equal(stalePl.name, 'Stale Old Mix');
+  assert.deepEqual(stalePl.tracks.map(t => t.id), ['S301', 'S302']);
+  assert.equal(calls.length, 0);
+
+  // 4b. In-flight refresh started under Account A completing after switching to Account B does not poison cache.
+  let markInFlightA;
+  let releaseInFlightA;
+  const enteredInFlightA = new Promise(resolve => { markInFlightA = resolve; });
+  const inFlightGate = new Promise(resolve => { releaseInFlightA = resolve; });
+  respond = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    const req = body.req_0;
+    if (req.method === 'uniform_get_Dissinfo') return jsonRes(envelope({ songlist: [] }));
+    if (req.method === 'get_recommend_feed') {
+      if (body.comm.platform !== 'wk_v17') return jsonRes(envelope({ retcode: 0, v_shelf: [] }));
+      return shelfReply(body.comm.qq === '11111'
+        ? [{ title: 'In-Flight A Mix', ids: [501, 502] }]
+        : [{ title: 'Active B Mix', ids: [601, 602] }]);
+    }
+    if (req.method === 'CgiGetTrackInfo') {
+      if (req.param.ids[0] === 501) {
+        markInFlightA();
+        await inFlightGate;
+      }
+      return jsonRes(envelope({ tracks: req.param.ids.map(id => mkSong(id, `S${id}`, `Song ${id}`)) }));
+    }
+    if (req.method === 'GetLoginUserInfo') {
+      return jsonRes(envelope({ info: { nick: `User ${body.comm.qq}` } }));
+    }
+    throw new Error(`Unexpected: ${req.method}`);
+  };
+
+  const inFlightA = plugin.home();
+  await enteredInFlightA;
+  await plugin.qqFinishSignIn(acctB);
+  const activeHomeB = await plugin.home();
+  const activeCardB = activeHomeB.sections[0].playlists[0];
+  releaseInFlightA();
+  const droppedHomeA = await inFlightA;
+  assert.ok(!droppedHomeA.sections.some(sec => sec.title === 'Recommended Songs'));
+  assert.deepEqual((await plugin.playlist({ id: activeCardB.id })).tracks.map(t => t.id), ['S601', 'S602']);
+
+  // 4c. In-flight refresh completing after clearMediaCaches() does not repopulate cleared shelfCache.
+  let pauseClearRace = false;
+  let markClearRace;
+  let releaseClearRace;
+  const enteredClearRace = new Promise(resolve => { markClearRace = resolve; });
+  const clearRaceGate = new Promise(resolve => { releaseClearRace = resolve; });
+  respond = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    const req = body.req_0;
+    if (req.method === 'uniform_get_Dissinfo') return jsonRes(envelope({ songlist: [] }));
+    if (req.method === 'get_recommend_feed') {
+      if (body.comm.platform !== 'wk_v17') return jsonRes(envelope({ retcode: 0, v_shelf: [] }));
+      return shelfReply([{ title: 'Pre-Clear Mix', ids: [701, 702] }]);
+    }
+    if (req.method === 'CgiGetTrackInfo') {
+      if (pauseClearRace) {
+        markClearRace();
+        await clearRaceGate;
+      }
+      return jsonRes(envelope({ tracks: req.param.ids.map(id => mkSong(id, `S${id}`, `Song ${id}`)) }));
+    }
+    throw new Error(`Unexpected: ${req.method}`);
+  };
+
+  const beforeClearCard = (await plugin.home()).sections[0].playlists[0];
+  pauseClearRace = true;
+  const preClearHomePromise = plugin.home();
+  await enteredClearRace;
+  plugin.clearMediaCaches();
+  releaseClearRace();
+  const preClearHome = await preClearHomePromise;
+  assert.ok(!preClearHome.sections.some(sec => sec.title === 'Recommended Songs'));
+  calls = [];
+  await assert.rejects(() => plugin.playlist({ id: beforeClearCard.id }), { code: 'unavailable' });
   assert.equal(calls.length, 0);
 });
 

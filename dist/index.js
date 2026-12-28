@@ -15218,11 +15218,13 @@ function createBrowse({
   const cursors = /* @__PURE__ */ new Map();
   const searchPages2 = /* @__PURE__ */ new Map();
   const shelfCache = /* @__PURE__ */ new Map();
+  let shelfCacheEpoch = 0;
   const categoryCoverCache = /* @__PURE__ */ new Map();
   const categoryTracksCache = /* @__PURE__ */ new Map();
   let squareTabsCache = { tabs: null, expiresAt: 0 };
   let hotSearchCache = { items: null, expiresAt: 0 };
   const pc = { ct: 24, cv: 0 };
+  const SHELF_CACHE_LIMIT = 64;
   const CATEGORY_COVER_TTL_MS = 30 * 60 * 1e3;
   const CATEGORY_TRACKS_TTL_MS = 15 * 60 * 1e3;
   const HOT_SEARCH_TTL_MS = 5 * 60 * 1e3;
@@ -15230,6 +15232,7 @@ function createBrowse({
     cursors.clear();
     searchPages2.clear();
     shelfCache.clear();
+    shelfCacheEpoch++;
     categoryCoverCache.clear();
     categoryTracksCache.clear();
     squareTabsCache = { tabs: null, expiresAt: 0 };
@@ -15331,9 +15334,31 @@ function createBrowse({
     if (data.code != null && Number(data.code) !== 0) throw new Error(`QQ Music daily songs: ${data.code}`);
     return tracksOf(Array.isArray(data.songlist) ? data.songlist : []);
   }
+  function shelfKey(owner, title, tracks) {
+    const input = `${owner}\0${title}\0${tracks.map((tr) => tr.id).join("\0")}`;
+    let h1 = 2166136261;
+    let h2 = 2654435761;
+    for (let i = 0; i < input.length; i++) {
+      const ch = input.charCodeAt(i);
+      h1 = Math.imul(h1 ^ ch, 16777619) >>> 0;
+      h2 = Math.imul(h2 ^ ch + (i & 255), 2246822507) >>> 0;
+    }
+    h1 = Math.imul(h1 ^ h1 >>> 16, 2146121005) >>> 0;
+    h2 = Math.imul(h2 ^ h2 >>> 16, 2221713035) >>> 0;
+    return `${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`;
+  }
+  function rememberShelf(entry) {
+    if (shelfCache.has(entry.key)) shelfCache.delete(entry.key);
+    else if (shelfCache.size >= SHELF_CACHE_LIMIT) {
+      shelfCache.delete(shelfCache.keys().next().value);
+    }
+    shelfCache.set(entry.key, entry);
+  }
   async function recommendedSongShelves() {
     const s = qqReadSession2();
-    if (!s) return [];
+    const owner = idOf(s?.musicid);
+    if (!s || !owner) return [];
+    const epoch = shelfCacheEpoch;
     const comm2 = {
       format: "json",
       ct: 20,
@@ -15409,15 +15434,21 @@ function createBrowse({
       const track = trackOf2(raw);
       if (Number.isSafeInteger(numericId) && numericId > 0 && track.id) byID.set(numericId, track);
     }
+    const current = qqReadSession2();
+    if (epoch !== shelfCacheEpoch || !current || idOf(current.musicid) !== owner) {
+      return [];
+    }
+    for (const [cachedKey, cachedShelf] of shelfCache) {
+      if (cachedShelf.owner !== owner) shelfCache.delete(cachedKey);
+    }
     const shelves = [];
-    shelfCache.clear();
     for (const item of picked) {
       const tracks = item.ids.map((id) => byID.get(id)).filter(Boolean);
       if (!tracks.length) continue;
-      const key = String(shelves.length);
+      const key = shelfKey(owner, item.title, tracks);
       const entry = { key, title: item.title, tracks };
       shelves.push(entry);
-      shelfCache.set(key, entry);
+      rememberShelf({ ...entry, owner });
     }
     return shelves;
   }
@@ -15937,14 +15968,8 @@ function createBrowse({
     if (page === "purchased") return purchasedBrowsePage();
     if (page === "me") return myPage(profile);
     if (page && page.startsWith("shelf:")) {
-      const key = page.slice(6);
-      let shelf = shelfCache.get(key);
-      if (!shelf) {
-        await recommendedSongShelves().catch(() => []);
-        shelf = shelfCache.get(key);
-      }
-      if (!shelf) unavailable("Recommendation list expired");
-      return { title: shelf.title, subtitle: t("Recommended Songs"), sections: [{ tracks: shelf.tracks }] };
+      const shelf = resolveShelf(page.slice(6));
+      return { title: shelf.title, subtitle: t("Recommended Songs"), sections: [{ tracks: [...shelf.tracks] }] };
     }
     unavailable("Unknown browse page");
   }
@@ -16059,19 +16084,21 @@ function createBrowse({
     }
     return names.join(" / ");
   }
-  async function resolveShelf(key) {
-    let shelf = shelfCache.get(key);
-    if (!shelf) {
-      await recommendedSongShelves().catch(() => []);
-      shelf = shelfCache.get(key);
+  function resolveShelf(key) {
+    const s = qqReadSession2();
+    const owner = idOf(s?.musicid);
+    const shelf = key ? shelfCache.get(key) : null;
+    if (!s || !owner || !shelf || shelf.owner !== owner) {
+      unavailable("Recommendation list expired");
     }
-    if (!shelf) unavailable("Recommendation list expired");
+    shelfCache.delete(key);
+    shelfCache.set(key, shelf);
     return shelf;
   }
   async function playlist2({ id }) {
     id = idOf(id);
     if (id.startsWith("shelf:")) {
-      const shelf = await resolveShelf(id.slice(6));
+      const shelf = resolveShelf(id.slice(6));
       const cover = shelf.tracks.find((tr) => tr.album?.imageUrl)?.album?.imageUrl || "";
       return {
         id,
@@ -16082,7 +16109,7 @@ function createBrowse({
         trackCount: shelf.tracks.length,
         mine: true,
         fixed: true,
-        tracks: shelf.tracks
+        tracks: [...shelf.tracks]
       };
     }
     if (id.startsWith("chart:")) {
@@ -17092,7 +17119,9 @@ async function qqFinishSignIn(value) {
   const session3 = qqSession(value);
   if (!session3) throw qqAuthError("QQ Music login returned an invalid credential");
   const profile = await qqAccountFor(session3);
+  const prev = qqReadSession();
   host.storage.set(qqAuthStorageKey, session3);
+  if (!prev || prev.musicid !== session3.musicid) clearMediaCaches2();
   return profile;
 }
 async function signIn() {
@@ -17132,6 +17161,7 @@ async function account() {
       }
       host.storage.remove(qqAuthStorageKey);
       lastAccountProfile = null;
+      clearMediaCaches2();
       return null;
     }
     throw error;

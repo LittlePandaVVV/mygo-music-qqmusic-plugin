@@ -75,11 +75,13 @@ export function createBrowse({
   const cursors = new Map();
   const searchPages = new Map();
   const shelfCache = new Map();
+  let shelfCacheEpoch = 0;
   const categoryCoverCache = new Map();
   const categoryTracksCache = new Map();
   let squareTabsCache = { tabs: null, expiresAt: 0 };
   let hotSearchCache = { items: null, expiresAt: 0 };
   const pc = { ct: 24, cv: 0 };
+  const SHELF_CACHE_LIMIT = 64;
   const CATEGORY_COVER_TTL_MS = 30 * 60 * 1000;
   const CATEGORY_TRACKS_TTL_MS = 15 * 60 * 1000;
   const HOT_SEARCH_TTL_MS = 5 * 60 * 1000;
@@ -88,6 +90,7 @@ export function createBrowse({
     cursors.clear();
     searchPages.clear();
     shelfCache.clear();
+    shelfCacheEpoch++;
     categoryCoverCache.clear();
     categoryTracksCache.clear();
     squareTabsCache = { tabs: null, expiresAt: 0 };
@@ -196,9 +199,33 @@ export function createBrowse({
     return tracksOf(Array.isArray(data.songlist) ? data.songlist : []);
   }
 
+  function shelfKey(owner, title, tracks) {
+    const input = `${owner}\0${title}\0${tracks.map(tr => tr.id).join('\0')}`;
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b1;
+    for (let i = 0; i < input.length; i++) {
+      const ch = input.charCodeAt(i);
+      h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
+      h2 = Math.imul(h2 ^ (ch + (i & 0xff)), 0x85ebca6b) >>> 0;
+    }
+    h1 = Math.imul(h1 ^ (h1 >>> 16), 0x7feb352d) >>> 0;
+    h2 = Math.imul(h2 ^ (h2 >>> 16), 0x846ca68b) >>> 0;
+    return `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
+  }
+
+  function rememberShelf(entry) {
+    if (shelfCache.has(entry.key)) shelfCache.delete(entry.key);
+    else if (shelfCache.size >= SHELF_CACHE_LIMIT) {
+      shelfCache.delete(shelfCache.keys().next().value);
+    }
+    shelfCache.set(entry.key, entry);
+  }
+
   async function recommendedSongShelves() {
     const s = qqReadSession();
-    if (!s) return [];
+    const owner = idOf(s?.musicid);
+    if (!s || !owner) return [];
+    const epoch = shelfCacheEpoch;
     const comm = {
       format: 'json', ct: 20, cv: 2276, platform: 'wk_v17',
       inCharset: 'utf-8', outCharset: 'utf-8', notice: 0, needNewCode: 1,
@@ -269,15 +296,23 @@ export function createBrowse({
       if (Number.isSafeInteger(numericId) && numericId > 0 && track.id) byID.set(numericId, track);
     }
 
+    const current = qqReadSession();
+    if (epoch !== shelfCacheEpoch || !current || idOf(current.musicid) !== owner) {
+      return [];
+    }
+
+    for (const [cachedKey, cachedShelf] of shelfCache) {
+      if (cachedShelf.owner !== owner) shelfCache.delete(cachedKey);
+    }
+
     const shelves = [];
-    shelfCache.clear();
     for (const item of picked) {
       const tracks = item.ids.map(id => byID.get(id)).filter(Boolean);
       if (!tracks.length) continue;
-      const key = String(shelves.length);
+      const key = shelfKey(owner, item.title, tracks);
       const entry = { key, title: item.title, tracks };
       shelves.push(entry);
-      shelfCache.set(key, entry);
+      rememberShelf({ ...entry, owner });
     }
     return shelves;
   }
@@ -822,14 +857,8 @@ export function createBrowse({
     if (page === 'purchased') return purchasedBrowsePage();
     if (page === 'me') return myPage(profile);
     if (page && page.startsWith('shelf:')) {
-      const key = page.slice(6);
-      let shelf = shelfCache.get(key);
-      if (!shelf) {
-        await recommendedSongShelves().catch(() => []);
-        shelf = shelfCache.get(key);
-      }
-      if (!shelf) unavailable('Recommendation list expired');
-      return { title: shelf.title, subtitle: t('Recommended Songs'), sections: [{ tracks: shelf.tracks }] };
+      const shelf = resolveShelf(page.slice(6));
+      return { title: shelf.title, subtitle: t('Recommended Songs'), sections: [{ tracks: [...shelf.tracks] }] };
     }
     unavailable('Unknown browse page');
   }
@@ -947,20 +976,22 @@ export function createBrowse({
     return names.join(' / ');
   }
 
-  async function resolveShelf(key) {
-    let shelf = shelfCache.get(key);
-    if (!shelf) {
-      await recommendedSongShelves().catch(() => []);
-      shelf = shelfCache.get(key);
+  function resolveShelf(key) {
+    const s = qqReadSession();
+    const owner = idOf(s?.musicid);
+    const shelf = key ? shelfCache.get(key) : null;
+    if (!s || !owner || !shelf || shelf.owner !== owner) {
+      unavailable('Recommendation list expired');
     }
-    if (!shelf) unavailable('Recommendation list expired');
+    shelfCache.delete(key);
+    shelfCache.set(key, shelf);
     return shelf;
   }
 
   async function playlist({ id }) {
     id = idOf(id);
     if (id.startsWith('shelf:')) {
-      const shelf = await resolveShelf(id.slice(6));
+      const shelf = resolveShelf(id.slice(6));
       const cover = shelf.tracks.find(tr => tr.album?.imageUrl)?.album?.imageUrl || '';
       return {
         id,
@@ -971,7 +1002,7 @@ export function createBrowse({
         trackCount: shelf.tracks.length,
         mine: true,
         fixed: true,
-        tracks: shelf.tracks,
+        tracks: [...shelf.tracks],
       };
     }
     if (id.startsWith('chart:')) {

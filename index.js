@@ -864,7 +864,9 @@ export async function qqFinishSignIn(value) {
   const session = qqSession(value);
   if (!session) throw qqAuthError('QQ Music login returned an invalid credential');
   const profile = await qqAccountFor(session);
+  const prev = qqReadSession();
   host.storage.set(qqAuthStorageKey, session);
+  if (!prev || prev.musicid !== session.musicid) clearMediaCaches();
   return profile;
 }
 
@@ -906,6 +908,7 @@ export async function account() {
       }
       host.storage.remove(qqAuthStorageKey);
       lastAccountProfile = null;
+      clearMediaCaches();
       return null;
     }
     throw error;
