@@ -5,7 +5,7 @@ function setCookies(headers) {
     if (list.length) return list;
   }
   const raw = typeof headers.get === 'function' ? headers.get('set-cookie') : '';
-  return raw ? raw.split(/,(?=\s*[^\s;,=]+=)/) : [];
+  return raw ? raw.split(/,(?=\s*[^\s;,=]+=)/).map(v => v.trim()) : [];
 }
 
 // The host has no Web Crypto API. Obtain an unpredictable token from QQ over
@@ -15,7 +15,7 @@ export async function wechatRandom(fetch, md5) {
   const response = await fetch(url);
   if (!response.ok) throw new Error('Could not initialize WeChat login');
   const headers = setCookies(response.headers);
-  const value = headers.map(v => /^qrsig=([^;]+)/i.exec(v)).find(Boolean)?.[1];
+  const value = headers.map(v => /^\s*qrsig=([^;\s]+)/i.exec(v)).find(Boolean)?.[1];
   if (!value || value.length < 64) throw new Error('Could not initialize WeChat login');
   await response.arrayBuffer();
   let counter = 0;

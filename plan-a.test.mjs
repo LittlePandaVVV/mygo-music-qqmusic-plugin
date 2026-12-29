@@ -1535,3 +1535,169 @@ test('volume null/empty guards, https ws6 detection, set-cookie fallback, album 
   assert.equal(ownedPl.trackCount, 12);
   assert.equal(ownedPl.owner, 'OwnerNick');
 });
+
+test('wechatRandom multi-cookie fallback, lyric entity decoding, search loop guard, inner data.code refresh, shelf $ title, allSongs short pages, album probe fallback, and played detail catch', async () => {
+  // 1. wechatRandom handles multi-cookie set-cookie fallback where qrsig is not the first cookie.
+  const sig = 'b'.repeat(64);
+  const rand = await wechatRandom(
+    async () => ({
+      ok: true,
+      headers: { get: k => (k.toLowerCase() === 'set-cookie' ? `pt_local_token=abc; Path=/, qrsig=${sig}; Domain=.ptlogin2.qq.com; Path=/` : null) },
+      arrayBuffer: async () => new ArrayBuffer(0),
+    }),
+    () => '0123456789abcdef0123456789abcdef',
+  );
+  assert.equal(rand(8).length, 8);
+
+  // 2. Legacy CGI lyrics decode HTML entities and tolerate malformed optional translation base64.
+  respond = (url, init) => {
+    if (url.includes('/lyric/')) {
+      return jsonRes({
+        code: 0,
+        lyric: Buffer.from('[00:01.00]I&apos;m &quot;ready&quot; &amp; free').toString('base64'),
+        trans: Buffer.from('[00:01.00]我&amp;你').toString('base64'),
+      });
+    }
+    const req = JSON.parse(init.body).req_0;
+    if (req.method === 'GetPlayLyricInfo') return jsonRes(envelope({ lyric: '', trans: '' }));
+    throw new Error(`Unexpected: ${url} ${req.method}`);
+  };
+  const lyr = await plugin.lyrics({ id: 'LYR_ENTITY' });
+  assert.equal(lyr.lrc, '[00:01.00]I\'m "ready" & free');
+  assert.equal(lyr.translation, '[00:01.00]我&你');
+
+  // 3. search() and legacy fallback return more=false when all rows on a page lack IDs (no pagination loop).
+  let filtered = false;
+  respond = (url, _init) => {
+    if (url.includes('/soso/fcgi-bin/client_search_cp')) {
+      return jsonRes({ code: 0, data: { song: { totalnum: 100, list: [{ title: 'No MID legacy' }] } } });
+    }
+    return jsonRes(envelope({
+      body: { song: { list: filtered ? [] : [{ title: 'No MID 1' }, { title: 'No MID 2' }] } },
+      meta: { sum: 100, is_filter: filtered ? -9 : 0 },
+    }));
+  };
+  const emptyPrimary = await plugin.search({ query: 'nomid', kind: 'tracks', offset: 0 });
+  assert.deepEqual(emptyPrimary, { tracks: [], more: false });
+  filtered = true;
+  const emptyLegacy = await plugin.search({ query: 'nomid-legacy', kind: 'tracks', offset: 0 });
+  assert.deepEqual(emptyLegacy, { tracks: [], more: false });
+
+  // 4. likeComment and purchasedPageData refresh WeChat when auth rejection is inside data.code (outer code=0).
+  const dev = { androidId: 'a', openUdid: 'u', imei: '1', qimei: 'q16', qimei36: 'q36', uid: '1', sid: '2' };
+  const mkWechat = key => ({ musicid: '55555', musickey: key, loginType: 1, refresh_key: 'rk', encryptUin: 'encW', device: dev });
+  storage.set('qqmusic.auth.v1', mkWechat('W_inner_old'));
+  let loginCalls = 0;
+  respond = (_url, init) => {
+    const body = JSON.parse(init.body);
+    if (body.req?.method === 'Login') {
+      loginCalls++;
+      return jsonRes({ code: 0, req: { code: 0, data: { str_musicid: '55555', musickey: 'W_inner_new', loginType: 1 } } });
+    }
+    if (body.req_0.method === 'UpdateHotComment') {
+      if (init.headers.Cookie.includes('W_inner_old')) return jsonRes(envelope({ code: 1000 }));
+      assert.match(init.headers.Cookie, /qm_keyst=W_inner_new/);
+      return jsonRes(envelope({ code: 0 }));
+    }
+    throw new Error(`Unexpected: ${body.req_0.method}`);
+  };
+  await plugin.likeComment({ commentId: 'cm_inner', on: true });
+  assert.equal(loginCalls, 1);
+  assert.equal(plugin.qqReadSession().musickey, 'W_inner_new');
+
+  storage.set('qqmusic.auth.v1', mkWechat('W_buy_old'));
+  loginCalls = 0;
+  respond = (url, init) => {
+    if (url.includes('/shop/fcgi-bin/fcg_get_order')) {
+      if (init.headers.Cookie.includes('W_buy_old')) return jsonRes({ code: 0, data: { code: 104401 } });
+      assert.match(init.headers.Cookie, /qm_keyst=W_buy_new/);
+      assert.equal(new URL(url).searchParams.get('g_tk'), String(hash33('W_buy_new', 5381)));
+      return jsonRes({ code: 0, data: { total: 0, songlist: [], albumlist: [] } });
+    }
+    const body = JSON.parse(init.body);
+    if (body.req?.method === 'Login') {
+      loginCalls++;
+      return jsonRes({ code: 0, req: { code: 0, data: { str_musicid: '55555', musickey: 'W_buy_new', loginType: 1 } } });
+    }
+    throw new Error(`Unexpected: ${url}`);
+  };
+  const bought = await plugin.browse({ page: 'purchased' });
+  assert.equal(bought.title, 'Purchased Music');
+  assert.equal(loginCalls, 1);
+
+  // 5. Shelf title_template replacement preserves $ sequences literally.
+  storage.set('qqmusic.auth.v1', signedSession);
+  respond = (_url, init) => {
+    const body = JSON.parse(init.body);
+    const req = body.req_0;
+    if (req.method === 'uniform_get_Dissinfo') return jsonRes(envelope({ songlist: [] }));
+    if (req.method === 'get_recommend_feed') {
+      if (body.comm.platform !== 'wk_v17') return jsonRes(envelope({ retcode: 0, v_shelf: [] }));
+      return jsonRes(envelope({
+        retcode: 0,
+        load_mark: -1,
+        v_shelf: [{
+          id: 207,
+          title_template: 'Based on 「{String}」',
+          title_content: "Ty Dolla $ign & $$ & $' & $&",
+          miscellany: { songList: '42' },
+          v_niche: [{ v_card: [{ id: '42', type: 200 }] }],
+        }],
+      }));
+    }
+    if (req.method === 'CgiGetTrackInfo') {
+      return jsonRes(envelope({ tracks: [{ id: 42, mid: 'DOLLAR_42', title: 'Song', interval: 180, album: { mid: 'AL' }, singer: [] }] }));
+    }
+    throw new Error(`Unexpected: ${req.method}`);
+  };
+  const homeDollar = await plugin.home();
+  assert.equal(homeDollar.sections[0].playlists[0].name, "Based on Ty Dolla $ign & $$ & $' & $&");
+
+  // 6. allSongs() continues sequentially from offsets[i] + rawLen after a short prefetched CgiGetDiss page.
+  const seenBegins = [];
+  respond = (_url, init) => {
+    const req = JSON.parse(init.body).req_0;
+    if (req.method === 'GetPlaylistByUin') {
+      return jsonRes(envelope({ v_playlist: [{ tid: 8888, dirId: 1, dirName: 'ShortPrefetch', songNum: 2000 }] }));
+    }
+    if (req.method === 'CgiGetDiss') {
+      const begin = req.param.song_begin;
+      seenBegins.push(begin);
+      let count = 0;
+      let hasmore = 0;
+      if (begin === 0) { count = 1000; hasmore = 1; }
+      else if (begin === 1000) { count = 500; hasmore = 1; }
+      else if (begin === 1500) { count = 500; hasmore = 0; }
+      const songlist = Array.from({ length: count }, (_, i) => ({
+        id: begin + i + 1, mid: `SP_${begin + i}`, title: `Track ${begin + i}`, interval: 100,
+        album: { mid: 'A1' }, singer: [],
+      }));
+      return jsonRes(envelope({ dirinfo: { title: 'ShortPrefetch' }, total_song_num: 2000, hasmore, songlist }));
+    }
+    throw new Error(`Unexpected: ${req.method}`);
+  };
+  const shortPl = await plugin.playlist({ id: '8888' });
+  assert.equal(shortPl.tracks.length, 2000);
+  assert.equal(shortPl.tracks[1499].id, 'SP_1499');
+  assert.equal(shortPl.tracks[1500].id, 'SP_1500');
+  assert.equal(shortPl.tracks[1999].id, 'SP_1999');
+  assert.ok(seenBegins.includes(1500));
+
+  // 7. album() still returns public album & tracks when optional IsAlbumFan probe fails.
+  respond = (url, init) => {
+    if (url.includes('/v8/fcg-bin/fcg_v8_album_info_cp.fcg')) {
+      return jsonRes({ code: 0, data: { mid: 'ALB_OK', name: 'Public Album', list: [{ mid: 'T1', title: 'Track 1', interval: 180, album: { mid: 'ALB_OK' }, singer: [] }] } });
+    }
+    const req = JSON.parse(init.body).req_0;
+    if (req.method === 'IsAlbumFan') return jsonRes({ code: 0, req_0: { code: 104401, data: {} } });
+    throw new Error(`Unexpected: ${url} ${req.method}`);
+  };
+  const alb = await plugin.album({ id: 'ALB_OK' });
+  assert.equal(alb.album.id, 'ALB_OK');
+  assert.equal(alb.album.saved, undefined);
+  assert.equal(alb.tracks.length, 1);
+
+  // 8. played() swallows transient get_song_detail_yqq errors when songId is uncached.
+  respond = () => jsonRes({}, 503);
+  await assert.doesNotReject(() => plugin.played({ id: 'UNCACHED_MID_503' }));
+});

@@ -261,7 +261,7 @@ export function createBrowse({
         const ordered = extractShelfSongIDs(shelf);
         if (!ordered.length) continue;
         let title = shelf.title_template
-          ? String(shelf.title_template).replace(/\{String\}/g, String(shelf.title_content || ''))
+          ? String(shelf.title_template).replace(/\{String\}/g, () => String(shelf.title_content || ''))
           : String(shelf.title_content || '');
         title = cleanShelfTitle(title) || t('Recommended Songs');
         let group = byTitle.get(title);
@@ -704,22 +704,40 @@ export function createBrowse({
   }
 
   async function purchasedPageData(kind, listKey, limit = 100, offset = 0) {
-    const s = qqReadSession();
+    const s = typeof activeSession === 'function' ? await activeSession() : qqReadSession();
     if (!s) needSignIn();
-    const token = String(hash33(s.musickey, 5381));
-    const body = await cgi('/shop/fcgi-bin/fcg_get_order', {
-      from: '1', cmd: 'sales_album', type: kind, uin: s.musicid,
-      start: String(offset), num: String(limit), platform: 'yqq',
-      ct: '24', cv: '4747474', inCharset: 'utf-8', notice: '0', needNewCode: '1',
-      g_tk: token, g_tk_new_20200303: token,
-    });
-    const data = body.data;
-    if (!data) throw new Error('QQ Music: missing purchased music data');
-    if (Number(data.code || 0) !== 0 || Number(data.subcode || 0) !== 0) {
-      throw new Error(`QQ Music purchased: ${data.code || data.subcode}`);
+    const send = async cur => {
+      const token = String(hash33(cur.musickey, 5381));
+      const body = await cgi('/shop/fcgi-bin/fcg_get_order', {
+        from: '1', cmd: 'sales_album', type: kind, uin: cur.musicid,
+        start: String(offset), num: String(limit), platform: 'yqq',
+        ct: '24', cv: '4747474', inCharset: 'utf-8', notice: '0', needNewCode: '1',
+        g_tk: token, g_tk_new_20200303: token,
+      });
+      const data = body.data;
+      if (!data) throw new Error('QQ Music: missing purchased music data');
+      const code = Number(data.code || 0);
+      const subcode = Number(data.subcode || 0);
+      if (code !== 0 || subcode !== 0) {
+        const err = new Error(`QQ Music purchased: ${code || subcode}`);
+        err.qqGlobalCode = 0;
+        err.qqCode = code || subcode;
+        err.fromInnerData = true;
+        throw err;
+      }
+      const entries = Array.isArray(data[listKey]) ? data[listKey] : [];
+      return { entries, total: Number(data.total) || entries.length };
+    };
+    try {
+      return await send(s);
+    } catch (err) {
+      if (err.fromInnerData && err.qqGlobalCode === 0 && [1000, 104400, 104401].includes(err.qqCode) && typeof refreshSession === 'function') {
+        let refreshed = null;
+        try { refreshed = await refreshSession(s); } catch { /* Throw original error below. */ }
+        if (refreshed) return send(refreshed);
+      }
+      throw err;
     }
-    const entries = Array.isArray(data[listKey]) ? data[listKey] : [];
-    return { entries, total: Number(data.total) || entries.length };
   }
 
   async function purchasedBrowsePage() {
@@ -1219,34 +1237,39 @@ export function createBrowse({
     const s = typeof activeSession === 'function' ? await activeSession() : qqReadSession();
     if (!s) needSignIn();
     if (typeof rpcRaw !== 'function') throw new Error('Comment write transport unavailable');
-    const send = cur => {
+    const send = async cur => {
       const { comm, headers } = commentWK17(cur);
       // Module name must NOT carry a "music." prefix (QQ returns code 500003 if prefixed).
-      return rpcRaw(
+      const data = await rpcRaw(
         'GlobalComment.GlobalCommentWriteServer',
         'UpdateHotComment',
         { comment_id: id, type: on ? 3 : 4, uin: cur.musicid },
         comm,
         headers,
       );
+      const code = Number(data?.code);
+      const subcode = data?.subcode != null ? Number(data.subcode) : 0;
+      if (!Number.isFinite(code) || code !== 0 || subcode !== 0) {
+        const err = new Error(`QQ Music likeComment: ${code || subcode}`);
+        if (Number.isFinite(code)) {
+          err.qqGlobalCode = 0;
+          err.qqCode = code || subcode;
+        }
+        throw err;
+      }
     };
-    let data;
     try {
-      data = await send(s);
+      await send(s);
     } catch (err) {
       if (err.qqGlobalCode === 0 && [1000, 104400, 104401].includes(err.qqCode) && typeof refreshSession === 'function') {
         let refreshed = null;
         try { refreshed = await refreshSession(s); } catch { /* Throw original error below. */ }
-        if (refreshed) data = await send(refreshed);
-        else throw err;
-      } else {
-        throw err;
+        if (refreshed) {
+          await send(refreshed);
+          return;
+        }
       }
-    }
-    const code = Number(data?.code);
-    const subcode = data?.subcode != null ? Number(data.subcode) : 0;
-    if (!Number.isFinite(code) || code !== 0 || subcode !== 0) {
-      throw new Error(`QQ Music likeComment: ${code || subcode}`);
+      throw err;
     }
   }
 

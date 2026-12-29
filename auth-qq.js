@@ -39,9 +39,9 @@ function status(body) {
   let rest = wrapper[1].trim();
   const values = [];
   while (rest) {
-    const m = /^'((?:[^'\\\r\n]|\\(?:['\\nrt]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}))*)'\s*/.exec(rest);
+    const m = /^'((?:[^'\\\r\n]|\\(?:['"\\/nrt]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}))*)'\s*/.exec(rest);
     if (!m) throw new Error("QQ login: malformed QR status");
-    values.push(m[1].replace(/\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|['\\nrt])/g, (_, c) => c[0] === "x" || c[0] === "u" ? String.fromCharCode(parseInt(c.slice(1), 16)) : ({ n: "\n", r: "\r", t: "\t" }[c] || c)));
+    values.push(m[1].replace(/\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|['"\\/nrt])/g, (_, c) => c[0] === "x" || c[0] === "u" ? String.fromCharCode(parseInt(c.slice(1), 16)) : ({ n: "\n", r: "\r", t: "\t" }[c] || c)));
     rest = rest.slice(m[0].length);
     if (!rest) break;
     if (rest[0] !== "," || values.length >= 7 || !rest.slice(1).trim()) throw new Error("QQ login: malformed QR status");

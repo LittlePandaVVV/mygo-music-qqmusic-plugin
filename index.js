@@ -2,7 +2,7 @@ import { qqSignIn } from './auth-qq.js';
 import { wechatSignIn, wechatDeviceComm, refreshWechatSession } from './auth-wechat.js';
 import { decodeQR } from './qr.js';
 import { wechatRandom, wechatCookieFetch } from './wechat-host.js';
-import { decodeQRC as rawDecodeQRC, parseQRC, attachLyricTranslations, decodeBase64UTF8 } from './qrc.js';
+import { decodeQRC as rawDecodeQRC, parseQRC, attachLyricTranslations, decodeBase64UTF8, decodeEntities } from './qrc.js';
 import {
   MOBILE_UA,
   rememberTrackRaw,
@@ -486,7 +486,7 @@ async function searchLegacyFallback(query, kind, page) {
   if (!section || !Array.isArray(section.list)) throw new Error('QQ Music: malformed legacy search response');
   const found = section.list.map(spec[2]).filter(item => item.id);
   const total = Number(section.totalnum) || 0;
-  return { found, more: section.list.length > 0 && page * pageSize < total };
+  return { found, more: found.length > 0 && page * pageSize < total };
 }
 
 export async function search({ query, kind, offset = 0 }) {
@@ -514,8 +514,8 @@ export async function search({ query, kind, offset = 0 }) {
     if (!list.length && Number(data.meta.is_filter) < 0) throw new Error('QQ Music search was filtered; try again later');
     const found = list.map(spec[2]).filter(item => item.id);
     if (kind === 'tracks' && found.length) await fillSearchCovers(found);
-    const more = list.length > 0 && page * pageSize < Number(data.meta.sum || 0);
-    if (more && found.length && pages) pages.set(offset + found.length, page + 1);
+    const more = found.length > 0 && page * pageSize < Number(data.meta.sum || 0);
+    if (more && pages) pages.set(offset + found.length, page + 1);
     return { [kind]: found, more };
   } catch (primaryErr) {
     // Only fall back to legacy CGI when QQ filtered the desktop search (is_filter < 0).
@@ -523,7 +523,7 @@ export async function search({ query, kind, offset = 0 }) {
     try {
       const fallback = await searchLegacyFallback(query, kind, page);
       if (kind === 'tracks' && fallback.found.length) await fillSearchCovers(fallback.found);
-      if (fallback.more && fallback.found.length && pages) pages.set(offset + fallback.found.length, page + 1);
+      if (fallback.more && pages) pages.set(offset + fallback.found.length, page + 1);
       return { [kind]: fallback.found, more: fallback.more };
     } catch {
       throw primaryErr;
@@ -776,21 +776,22 @@ export async function lyrics({ id }) {
       try { translation = decodeQRC(data.trans || ''); } catch { /* Some songs have no encrypted translation. */ }
       if (!translation || !/\[\d{1,3}:\d{2}/.test(translation)) translation = await lyricTranslation(id);
       if (translation) attachLyricTranslations(lines, translation);
-      return cacheAndReturn({ lines, translation });
+      return cacheAndReturn({ lines, translation: translation ? decodeEntities(translation) : '' });
     }
     if (/\[\d{1,3}:\d{2}/.test(original)) {
       let translation = '';
       try { translation = decodeQRC(data.trans || ''); } catch { /* ignore */ }
       if (!translation || !/\[\d{1,3}:\d{2}/.test(translation)) translation = await lyricTranslation(id);
-      return cacheAndReturn({ lrc: original, translation });
+      return cacheAndReturn({ lrc: decodeEntities(original), translation: translation ? decodeEntities(translation) : '' });
     }
   } catch {
     /* QQ may not have QRC for this song; fall back to ordinary lyrics. */
   }
   const data = await cgi('/lyric/fcgi-bin/fcg_query_lyric_new.fcg', { songmid: id });
-  let translation = decodeBase64UTF8(data.trans);
+  let translation = '';
+  try { translation = decodeBase64UTF8(data.trans); } catch { /* ignore malformed optional translation */ }
   if (!translation || !/\[\d{1,3}:\d{2}/.test(translation)) translation = await lyricTranslation(id);
-  return cacheAndReturn({ lrc: decodeBase64UTF8(data.lyric), translation });
+  return cacheAndReturn({ lrc: decodeEntities(decodeBase64UTF8(data.lyric)), translation: translation ? decodeEntities(translation) : '' });
 }
 
 export async function album({ id }) {
@@ -803,11 +804,12 @@ export async function album({ id }) {
   if (!result.artists.length && tracks.length) result.artists = tracks[0].artists;
   const session = await activeStoredSession();
   if (session) {
-    const numeric = Number(session.musicid);
-    const owner = Number.isSafeInteger(numeric) ? numeric : session.musicid;
-    const status = await qqAuthRpc('music.musicasset.AlbumFavRead', 'IsAlbumFan', { uin: owner, v_albumMid: [id] }, session);
-    if (typeof status.m_fan?.[id] !== 'boolean') throw new Error('QQ Music missing album saved status');
-    result.saved = status.m_fan[id];
+    try {
+      const numeric = Number(session.musicid);
+      const owner = Number.isSafeInteger(numeric) ? numeric : session.musicid;
+      const status = await qqAuthRpc('music.musicasset.AlbumFavRead', 'IsAlbumFan', { uin: owner, v_albumMid: [id] }, session);
+      if (typeof status.m_fan?.[id] === 'boolean') result.saved = status.m_fan[id];
+    } catch { /* Optional favorite state probe. */ }
   }
   return { album: result, tracks };
 }
@@ -1098,14 +1100,25 @@ export async function browse(args) {
 export const comments = qqBrowse.comments;
 export const likeComment = qqBrowse.likeComment;
 
-const playHistoryGuid = String(Math.floor(Math.random() * 900000000000000000) + 100000000000000000);
+function randomDigits(len = 18) {
+  let out = String(Math.floor(Math.random() * 9) + 1);
+  while (out.length < len) out += String(Math.floor(Math.random() * 10));
+  return out;
+}
+
+const playHistoryGuid = randomDigits(18);
 
 export async function played({ id }) {
   let session = await activeStoredSession();
   if (!session || !id) return;
   let songId = knownTrack(id)?.songId;
   if (!songId) {
-    const detail = await rpc('music.pf_song_detail_svr', 'get_song_detail_yqq', { song_type: 0, song_mid: id, song_id: '0' });
+    let detail;
+    try {
+      detail = await rpc('music.pf_song_detail_svr', 'get_song_detail_yqq', { song_type: 0, song_mid: id, song_id: '0' });
+    } catch {
+      return;
+    }
     const t = detail.track_info;
     if (!t || (t.mid || t.songmid) !== id) return;
     rememberTrackRaw(t);
@@ -1278,6 +1291,7 @@ export function createLibrary({
 
     let nextBegin = start + size;
     const total = Number(first.total_song_num) || 0;
+    let stepByRaw = false;
 
     // Concurrent 4-worker prefetch for large playlists (matching Lilt's playlist_paging.go).
     if (firstRawCount >= size && total > start + size) {
@@ -1308,18 +1322,24 @@ export function createLibrary({
         const entry = pages[i];
         if (!entry) break;
         if (entry.err) throw entry.err;
-        nextBegin = offsets[i] + size;
         const rawLen = appendPage(entry.page);
         if (!hasMore(entry.page)) return { first, tracks: result };
         if (!rawLen) throw new Error('QQ Music song list incomplete');
+        nextBegin = offsets[i] + rawLen;
+        if (rawLen < size) {
+          stepByRaw = true;
+          break;
+        }
       }
     }
 
-    for (let begin = nextBegin; begin < start + 100000; begin += size) {
+    for (let begin = nextBegin, fetched = 0; begin < start + 100000 && fetched < 100; fetched++) {
       const page = await fetchPage(begin);
       const rawLen = appendPage(page);
       if (!hasMore(page)) return { first, tracks: result };
       if (!rawLen) break;
+      if (firstRawCount >= size && rawLen < size) stepByRaw = true;
+      begin += stepByRaw ? rawLen : size;
     }
     throw new Error('QQ Music song list incomplete');
   }

@@ -69,6 +69,25 @@ test("rejects expired, invalid and untrusted QR responses", async () => {
   ]) await assert.rejects(qqSignIn(fixture(settings).deps), pattern);
 });
 
+test("accepts escaped double quotes and slashes in ptuiCB strings", async () => {
+  const f = fixture();
+  const origFetch = f.deps.fetch;
+  f.deps.fetch = async (address, options) => {
+    const res = await origFetch(address, options);
+    if (String(address).includes("ptqrlogin")) {
+      const text = await res.text();
+      if (text.startsWith("ptuiCB('0'")) {
+        const patched = text.replace("'nick'", "'nick\\\"a\\/b'");
+        return { ...res, text: async () => patched };
+      }
+      return { ...res, text: async () => text };
+    }
+    return res;
+  };
+  const s = await qqSignIn(f.deps);
+  assert.equal(s.musicid, "12345");
+});
+
 test("rejects bad session responses and bounds polling", async () => {
   for (const result of [
     { code: 1, req: { code: 0 } },

@@ -320,7 +320,7 @@ export function decodeEntities(text) {
 }
 
 export function parseQRC(input) {
-  const wrapped = /\bLyricContent="([\s\S]*?)"/.exec(input);
+  const wrapped = /\bLyricContent="([\s\S]*?)"\s*(?=\/>|\w+=")/.exec(input) || /\bLyricContent="([\s\S]*?)"/.exec(input);
   const content = wrapped ? decodeEntities(wrapped[1]) : input;
   const lines = [];
   for (const raw of content.split(/\r?\n/)) {
@@ -354,8 +354,8 @@ export function attachLyricTranslations(lines, translation) {
     const matches = [...raw.matchAll(/\[(\d+):(\d+)(?:[.:](\d+))?\]/g)];
     if (!matches.length) continue;
     const last = matches[matches.length - 1];
-    const text = raw.slice(last.index + last[0].length).trim();
-    if (!text) continue;
+    const text = decodeEntities(raw.slice(last.index + last[0].length)).trim();
+    if (!text || text === '//') continue;
     for (const match of matches) {
       const time = Number(match[1]) * 60000 + Number(match[2]) * 1000 + Number(`0.${match[3] || 0}`) * 1000;
       let best;
