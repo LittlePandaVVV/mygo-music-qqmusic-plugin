@@ -1,7 +1,9 @@
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
-import { parseFLACStreamInfo, MOBILE_UA } from './media-cache.js';
+import { parseFLACStreamInfo, inspectHiResFLAC, selectStreamDomain, rememberTrackRaw, knownTrack, getLoudness, MOBILE_UA } from './media-cache.js';
+import { hash33 } from './browse.js';
+import { wechatRandom, wechatCookieFetch } from './wechat-host.js';
 
 const storage = new Map();
 const settings = new Map();
@@ -1121,4 +1123,415 @@ test('lyrics LRU cache avoids duplicate RPCs and malformed percent-encoding in b
   // Malformed % sequence in hot-search page ID degrades safely instead of throwing URIError.
   const topic = await plugin.browse({ page: 'hot-search:100%bad' });
   assert.equal(topic.title, '100%bad');
+});
+
+test('WeChat refresh works across multi-step library writes, custom comm authst, staggered concurrent 104401s, string expiry, purchased g_tk, and comments', async () => {
+  const baseDevice = { androidId: 'a', openUdid: 'u', imei: '1', qimei: 'q16', qimei36: 'q36', uid: '1', sid: '2' };
+  const makeWechat = (key, extra = {}) => ({
+    musicid: '55555', musickey: key, loginType: 1, refresh_key: 'rk', encryptUin: 'encW', device: baseDevice, ...extra,
+  });
+
+  // 1. Multi-step like() succeeds when step 1 refreshes W_old -> W_new and steps 2-4 reuse W_new.
+  storage.set('qqmusic.auth.v1', makeWechat('W_old'));
+  let loginCalls = 0;
+  let liked = false;
+  respond = (_url, init) => {
+    const body = JSON.parse(init.body);
+    if (body.req?.method === 'Login') {
+      loginCalls++;
+      return jsonRes({ code: 0, req: { code: 0, data: { str_musicid: '55555', musickey: 'W_new', loginType: 1 } } });
+    }
+    const req = body.req_0;
+    if (body.comm.authst === 'W_old') return jsonRes({ code: 0, req_0: { code: 104401, data: {} } });
+    assert.equal(body.comm.authst, 'W_new');
+    if (req.method === 'IsSongFanByMid') return jsonRes(envelope({ m_fan: { MidLike1: liked } }));
+    if (req.method === 'get_song_detail_yqq') return jsonRes(envelope({ track_info: { mid: 'MidLike1', id: 888 } }));
+    if (req.method === 'AddSonglist') {
+      liked = true;
+      return jsonRes(envelope({ retCode: 0, result: { tid: 1, dirId: 201 } }));
+    }
+    throw new Error(`Unexpected: ${req.method}`);
+  };
+  await plugin.like({ id: 'MidLike1', on: true });
+  assert.equal(liked, true);
+  assert.equal(loginCalls, 1);
+  assert.equal(plugin.qqReadSession().musickey, 'W_new');
+
+  // 2. Custom comm with authst (search, home get_recommend_feed + recommendedSongShelves) refreshes comm.authst on retry,
+  //    and staggered concurrent 104401s do not trigger duplicate Login refresh calls.
+  storage.set('qqmusic.auth.v1', makeWechat('W_old2'));
+  loginCalls = 0;
+  let releaseDelayed104401;
+  const delayed104401 = new Promise(resolve => { releaseDelayed104401 = resolve; });
+  let slowRejectWaiting;
+  const slowRejectEntered = new Promise(resolve => { slowRejectWaiting = resolve; });
+  respond = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    if (body.req?.method === 'Login') {
+      loginCalls++;
+      return jsonRes({ code: 0, req: { code: 0, data: { str_musicid: '55555', musickey: 'W_new2', loginType: 1 } } });
+    }
+    const req = body.req_0;
+    if (body.comm.authst === 'W_old2') {
+      if (req.method === 'DoSearchForQQMusicDesktop') {
+        slowRejectWaiting();
+        await delayed104401;
+      }
+      return jsonRes({ code: 0, req_0: { code: 104401, data: {} } });
+    }
+    assert.equal(body.comm.authst, 'W_new2');
+    assert.match(init.headers.Cookie, /qm_keyst=W_new2/);
+    if (req.method === 'DoSearchForQQMusicDesktop') {
+      return jsonRes(envelope({ body: { song: { list: [{ mid: 'SR1', title: 'Found', interval: 100, album: { mid: 'AL1' }, singer: [] }] } }, meta: { sum: 1 } }));
+    }
+    if (req.method === 'uniform_get_Dissinfo') return jsonRes(envelope({ songlist: [] }));
+    if (req.method === 'get_recommend_feed') {
+      if (body.comm.platform === 'wk_v17') {
+        return jsonRes(envelope({
+          retcode: 0,
+          load_mark: -1,
+          v_shelf: [{ id: 207, title_content: 'Mix', miscellany: { songList: '10' }, v_niche: [{ v_card: [{ id: '10', type: 200 }] }] }],
+        }));
+      }
+      return jsonRes(envelope({
+        retcode: 0,
+        v_shelf: [{ v_niche: [{ v_card: [{ id: '777', type: 500, subtype: 0, jumptype: 10014, title: 'Rec' }] }] }],
+      }));
+    }
+    if (req.method === 'CgiGetTrackInfo') {
+      return jsonRes(envelope({ tracks: [{ id: 10, mid: 'SH10', title: 'Shelf Song', interval: 120, album: { mid: 'AL10' }, singer: [] }] }));
+    }
+    throw new Error(`Unexpected: ${req.method}`);
+  };
+  const slowSearch = plugin.search({ query: 'refresh', kind: 'tracks', offset: 0 });
+  await slowRejectEntered;
+  const homePage = await plugin.home();
+  assert.equal(homePage.sections[0].title, 'Recommended Songs');
+  assert.equal(homePage.sections[1].playlists[0].id, '777');
+  assert.equal(loginCalls, 1);
+  // Now release the staggered 104401 from slowSearch; it must reuse W_new2 without a 2nd Login call!
+  releaseDelayed104401();
+  const searchRes = await slowSearch;
+  assert.equal(searchRes.tracks[0].id, 'SR1');
+  assert.equal(loginCalls, 1);
+
+  // 3. String musickeyCreateTime & keyExpiresIn still trigger proactive local expiry refresh.
+  const pastSec = Math.floor(Date.now() / 1000) - 7200;
+  storage.set('qqmusic.auth.v1', makeWechat('W_str_old', { musickeyCreateTime: String(pastSec), keyExpiresIn: '3600' }));
+  loginCalls = 0;
+  respond = (_url, init) => {
+    const body = JSON.parse(init.body);
+    if (body.req?.method === 'Login') {
+      loginCalls++;
+      return jsonRes({ code: 0, req: { code: 0, data: { str_musicid: '55555', musickey: 'W_str_new', loginType: 1, keyExpiresIn: '7200', musickeyCreateTime: String(Math.floor(Date.now() / 1000)) } } });
+    }
+    assert.equal(body.comm.authst, 'W_str_new');
+    return jsonRes(envelope({ m_fan: { MidExp1: true } }));
+  };
+  assert.deepEqual(await plugin.isLiked({ ids: ['MidExp1'] }), { MidExp1: true });
+  assert.equal(loginCalls, 1);
+  assert.strictEqual(typeof plugin.qqReadSession().keyExpiresIn, 'number');
+
+  // 4. Purchased page recomputes g_tk after WeChat refresh; comments & likeComment refresh WeChat too.
+  storage.set('qqmusic.auth.v1', makeWechat('W_cgi_old'));
+  const expectedNewGtk = String(hash33('W_cgi_new', 5381));
+  loginCalls = 0;
+  respond = (url, init) => {
+    if (url.includes('/shop/fcgi-bin/fcg_get_order')) {
+      const parsed = new URL(url);
+      if (init.headers.Cookie.includes('W_cgi_old')) return jsonRes({ code: 104401, data: {} });
+      assert.match(init.headers.Cookie, /qm_keyst=W_cgi_new/);
+      assert.equal(parsed.searchParams.get('g_tk'), expectedNewGtk);
+      assert.equal(parsed.searchParams.get('g_tk_new_20200303'), expectedNewGtk);
+      return jsonRes({ code: 0, data: { total: 0, songlist: [], albumlist: [] } });
+    }
+    const body = JSON.parse(init.body);
+    if (body.req?.method === 'Login') {
+      loginCalls++;
+      return jsonRes({ code: 0, req: { code: 0, data: { str_musicid: '55555', musickey: 'W_cgi_new', loginType: 1 } } });
+    }
+    throw new Error(`Unexpected: ${url}`);
+  };
+  const purchased = await plugin.browse({ page: 'purchased' });
+  assert.equal(purchased.title, 'Purchased Music');
+  assert.equal(loginCalls, 1);
+
+  storage.set('qqmusic.auth.v1', makeWechat('W_cm_old'));
+  loginCalls = 0;
+  respond = (_url, init) => {
+    const body = JSON.parse(init.body);
+    if (body.req?.method === 'Login') {
+      loginCalls++;
+      return jsonRes({ code: 0, req: { code: 0, data: { str_musicid: '55555', musickey: 'W_cm_new', loginType: 1 } } });
+    }
+    const req = body.req_0;
+    if (req.method === 'get_song_detail_yqq') return jsonRes(envelope({ track_info: { mid: 'MID_CM', id: 55 } }));
+    if (init.headers?.Cookie?.includes('W_cm_old')) return jsonRes({ code: 0, req_0: { code: 104401, data: {} } });
+    assert.match(init.headers?.Cookie || '', /qm_keyst=W_cm_new/);
+    if (req.method === 'GetHotCommentList') return jsonRes(envelope({ CommentList: { Total: 1, HasMore: 0, Comments: [{ CmId: 'c1', Nick: 'A', Content: 'Hi', IsPraised: 1 }] } }));
+    if (req.method === 'GetNewCommentList') return jsonRes(envelope({ CommentList: { Total: 1, HasMore: 0, Comments: [] } }));
+    if (req.method === 'UpdateHotComment') return jsonRes(envelope({ code: 0 }));
+    throw new Error(`Unexpected: ${req.method}`);
+  };
+  const cm = await plugin.comments({ trackId: 'MID_CM' });
+  assert.equal(cm.comments[0].liked, true);
+  assert.equal(loginCalls, 1);
+
+  storage.set('qqmusic.auth.v1', makeWechat('W_cm_old'));
+  loginCalls = 0;
+  await plugin.likeComment({ commentId: 'c1', on: true });
+  assert.equal(loginCalls, 1);
+  assert.equal(plugin.qqReadSession().musickey, 'W_cm_new');
+});
+
+test('account() clears revoked WeChat refresh tokens and never wipes a newly switched session mid-flight', async () => {
+  const dev = { androidId: 'a', openUdid: 'u', imei: '1', qimei: 'q16', qimei36: 'q36', uid: '1', sid: '2' };
+  const wechatDead = { musicid: '55555', musickey: 'W_dead', loginType: 1, refresh_key: 'rk_dead', device: dev };
+  storage.set('qqmusic.auth.v1', wechatDead);
+  respond = (_url, init) => {
+    const body = JSON.parse(init.body);
+    if (body.req?.method === 'Login') return jsonRes({ code: 0, req: { code: 104401, data: {} } });
+    return jsonRes({ code: 0, req_0: { code: 104401, data: {} } });
+  };
+  assert.equal(await plugin.account(), null);
+  assert.equal(plugin.qqReadSession(), null);
+
+  // Transient refresh failure preserves the session instead of logging the user out.
+  storage.set('qqmusic.auth.v1', wechatDead);
+  respond = (_url, init) => {
+    const body = JSON.parse(init.body);
+    if (body.req?.method === 'Login') return jsonRes({}, 503);
+    return jsonRes({ code: 0, req_0: { code: 104401, data: {} } });
+  };
+  await assert.rejects(() => plugin.account(), /HTTP 503/);
+  assert.equal(plugin.qqReadSession()?.musickey, 'W_dead');
+
+  // If user switches to Account B while Account A's account() check is in flight, Account B is preserved.
+  const acctA = { musicid: '11111', musickey: 'QA_old', loginType: 2 };
+  const acctB = { musicid: '22222', musickey: 'QB_new', loginType: 2 };
+  storage.set('qqmusic.auth.v1', acctA);
+  let releaseA;
+  const gateA = new Promise(resolve => { releaseA = resolve; });
+  let enteredA;
+  const waitingA = new Promise(resolve => { enteredA = resolve; });
+  respond = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    if (body.comm.qq === '11111') {
+      enteredA();
+      await gateA;
+      return jsonRes({ code: 0, req_0: { code: 104401, data: {} } });
+    }
+    return jsonRes(envelope({ info: { nick: 'User B' } }));
+  };
+  const checkA = plugin.account();
+  await waitingA;
+  await plugin.qqFinishSignIn(acctB);
+  releaseA();
+  assert.equal(await checkA, null);
+  assert.equal(plugin.qqReadSession()?.musicid, '22222');
+});
+
+test('inspectHiResFLAC bounds 200 OK streaming reads and refuses unbounded non-streaming 200 OK bodies', async () => {
+  const header = makeFlacHeader(96000, 2, 24);
+  let chunksProduced = 0;
+  let cancelled = false;
+  const hugeStream = new ReadableStream({
+    pull(controller) {
+      chunksProduced++;
+      if (chunksProduced === 1) {
+        const first = new Uint8Array(32768);
+        first.set(header, 0);
+        controller.enqueue(first);
+      } else {
+        controller.enqueue(new Uint8Array(32768));
+      }
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const streamed = await inspectHiResFLAC('https://aqqmusic.tc.qq.com/RS01test.flac', async () =>
+    new Response(hugeStream, { status: 200, headers: { 'content-length': '80000000' } }),
+  );
+  assert.ok(streamed);
+  assert.equal(streamed.info.bitsPerSample, 24);
+  assert.equal(streamed.size, 80000000);
+  assert.equal(cancelled, true);
+  assert.ok(chunksProduced <= 3, `expected bounded read, produced ${chunksProduced} chunks`);
+
+  // Non-streaming host returning 200 OK with >64 KiB body must not call arrayBuffer().
+  let arrayBufferCalled = false;
+  const rejected = await inspectHiResFLAC('https://aqqmusic.tc.qq.com/RS01test.flac', async () => ({
+    status: 200,
+    headers: new Headers({ 'content-length': '80000000' }),
+    arrayBuffer: async () => { arrayBufferCalled = true; return new ArrayBuffer(0); },
+  }));
+  assert.equal(rejected, null);
+  assert.equal(arrayBufferCalled, false);
+});
+
+test('comments pagination survives cache clear mid-flight and dissInfoPlaylist continues after short prefetched pages', async () => {
+  // 1. Paginated comments() mid-flight cache clear must not throw TypeError or repopulate cursors.
+  let releasePage2;
+  const page2Gate = new Promise(resolve => { releasePage2 = resolve; });
+  let enteredPage2;
+  const waitingPage2 = new Promise(resolve => { enteredPage2 = resolve; });
+  respond = async (_url, init) => {
+    const req = JSON.parse(init.body).req_0;
+    if (req.method === 'get_song_detail_yqq') return jsonRes(envelope({ track_info: { mid: 'CM_RACE', id: 77 } }));
+    if (req.method === 'GetHotCommentList') return jsonRes(envelope({ CommentList: { Total: 5, HasMore: 0, Comments: [] } }));
+    if (req.param.PageNum === 0) {
+      return jsonRes(envelope({ CommentList: { Total: 5, HasMore: 1, Comments: [{ CmId: 'p1', SeqNo: '1', Content: 'First' }] } }));
+    }
+    enteredPage2();
+    await page2Gate;
+    return jsonRes(envelope({ CommentList: { Total: 5, HasMore: 1, Comments: [{ CmId: 'p2', SeqNo: '2', Content: 'Second' }] } }));
+  };
+  const p1 = await plugin.comments({ trackId: 'CM_RACE', offset: 0 });
+  assert.equal(p1.more, true);
+  const p2Promise = plugin.comments({ trackId: 'CM_RACE', offset: 1 });
+  await waitingPage2;
+  plugin.clearMediaCaches();
+  releasePage2();
+  const p2 = await p2Promise;
+  assert.equal(p2.comments[0].id, 'p2');
+  // Next page cursor was not repopulated after clearMediaCaches().
+  await assert.rejects(() => plugin.comments({ trackId: 'CM_RACE', offset: 2 }), { code: 'unavailable' });
+
+  // 2. dissInfoPlaylist continues sequentially when a prefetched page returns < 1000 items with hasMore=1.
+  const seenBegins = [];
+  respond = (url, init) => {
+    if (url.includes('fcg_ucc_getcdinfo_byids_cp')) return jsonRes({ code: 10 });
+    const req = JSON.parse(init.body).req_0;
+    assert.equal(req.method, 'uniform_get_Dissinfo');
+    const begin = req.param.song_begin;
+    seenBegins.push(begin);
+    let count = 0;
+    let hasmore = 0;
+    if (begin === 0) { count = 1000; hasmore = 1; }
+    else if (begin === 1000) { count = 500; hasmore = 1; }
+    else if (begin === 1500) { count = 500; hasmore = 0; }
+    else { count = 0; hasmore = 0; }
+    const songlist = Array.from({ length: count }, (_, i) => ({
+      id: begin + i + 1, mid: `D_${begin + i}`, title: `Track ${begin + i}`, interval: 100,
+      album: { mid: 'A1' }, singer: [],
+    }));
+    return jsonRes(envelope({
+      dirinfo: { title: 'Short-Page List', host_nick: 'DJ' },
+      total_song_num: 2000,
+      hasmore,
+      songlist,
+    }));
+  };
+  const pl = await plugin.playlist({ id: '999888' });
+  assert.equal(pl.tracks.length, 2000);
+  assert.equal(pl.tracks[1499].id, 'D_1499');
+  assert.equal(pl.tracks[1500].id, 'D_1500');
+  assert.equal(pl.tracks[1999].id, 'D_1999');
+  assert.ok(seenBegins.includes(1500));
+});
+
+test('volume null/empty guards, https ws6 detection, set-cookie fallback, album pmid separation, and My Page ownedPlaylists isolation', async () => {
+  // 1. Null/empty/zero-struct volume on list endpoints does not poison loudness cache.
+  rememberTrackRaw({ mid: 'VOL_NULL', volume: { gain: null, peak: null } });
+  rememberTrackRaw({ mid: 'VOL_EMPTY', volume: { gain: '', peak: '' } });
+  rememberTrackRaw({ mid: 'VOL_ZERO', volume: { gain: 0, peak: 0 } });
+  assert.equal(knownTrack('VOL_NULL').hasLoudness, false);
+  assert.equal(knownTrack('VOL_EMPTY').hasLoudness, false);
+  assert.equal(knownTrack('VOL_ZERO').hasLoudness, false);
+  assert.equal(getLoudness('VOL_NULL'), null);
+  assert.equal(getLoudness('VOL_ZERO'), null);
+  // Detail response with no volume still caches (0, 0).
+  rememberTrackRaw({ mid: 'VOL_DETAIL' }, { fromDetail: true });
+  assert.deepEqual(getLoudness('VOL_DETAIL'), { gain: 0, peak: 0 });
+
+  // 2. https://ws6.stream.qqmusic.qq.com/ is treated as a ws host so selectStreamDomain probes sjy6.
+  let probedSjy6 = false;
+  const chosen = await selectStreamDomain({
+    sip: ['https://ws6.stream.qqmusic.qq.com/'],
+    guid: '123',
+    purl: 'M500x.mp3',
+    fetchImpl: async url => {
+      if (url.startsWith('http://sjy6.stream.qqmusic.qq.com/')) {
+        probedSjy6 = true;
+        return new Response('x', { status: 206 });
+      }
+      throw new Error(`Unexpected probe: ${url}`);
+    },
+  });
+  assert.equal(probedSjy6, true);
+  assert.equal(chosen, 'http://sjy6.stream.qqmusic.qq.com/');
+
+  // 3. wechatRandom and wechatCookieFetch work when Headers only exposes get('set-cookie').
+  const sig = 'a'.repeat(64);
+  const rand = await wechatRandom(
+    async () => ({
+      ok: true,
+      headers: { get: k => (k.toLowerCase() === 'set-cookie' ? `qrsig=${sig}; Domain=.ptlogin2.qq.com; Path=/` : null) },
+      arrayBuffer: async () => new ArrayBuffer(0),
+    }),
+    () => '0123456789abcdef0123456789abcdef',
+  );
+  assert.equal(rand(8).length, 8);
+
+  const sentCookies = [];
+  const wrappedFetch = wechatCookieFetch(async (url, opts) => {
+    sentCookies.push({ url, cookie: opts.headers?.Cookie || '' });
+    return {
+      status: 200,
+      headers: {
+        get: k => (k.toLowerCase() === 'set-cookie' && url.includes('/connect/qrconnect')
+          ? 'wx_sid=abc; Domain=.weixin.qq.com; Path=/, wx_flag=1; Path=/connect'
+          : null),
+      },
+    };
+  });
+  await wrappedFetch('https://open.weixin.qq.com/connect/qrconnect');
+  await wrappedFetch('https://lp.open.weixin.qq.com/connect/l/qrconnect');
+  assert.equal(sentCookies[1].cookie, 'wx_sid=abc');
+
+  // 4. albumOf keeps album.id empty when only pmid is present (uses pmid for cover),
+  //    My Page fetches owned playlists without encryptUin/CgiGetPlaylistFavInfo,
+  //    and qqLibrary.playlist uses fresh total_song_num + preserves owner.
+  storage.set('qqmusic.auth.v1', { musicid: '12345', musickey: 'Q_test', loginType: 2 }); // note: no encryptUin
+  respond = (url, init) => {
+    if (url.includes('fcg_get_profile_homepage')) throw new Error('My Page must not require encryptUin');
+    if (url.includes('/shop/fcgi-bin/fcg_get_order')) return jsonRes({ code: 0, data: { total: 0, albumlist: [] } });
+    const req = JSON.parse(init.body).req_0;
+    if (req.method === 'CgiGetPlaylistFavInfo') throw new Error('My Page must not call CgiGetPlaylistFavInfo');
+    if (req.method === 'DoSearchForQQMusicDesktop') {
+      return jsonRes(envelope({
+        body: { song: { list: [{ id: 1, mid: 'T_PMID', title: 'Single', interval: 100, album: { mid: '', pmid: 'PHOTO_1', name: 'Single' }, singer: [] }] } },
+        meta: { sum: 1 },
+      }));
+    }
+    if (req.method === 'SRFVipQuery_V2') return jsonRes(envelope({ infoMap: {} }));
+    if (req.method === 'GetPlaylistByUin') {
+      return jsonRes(envelope({ v_playlist: [{ tid: 555, dirId: 1, dirName: 'Owned', songNum: 3 }] }));
+    }
+    if (req.method === 'GetRecommendFeed') return jsonRes(envelope({ List: [] }));
+    if (req.method === 'GetAll') return jsonRes(envelope({ group: [] }));
+    if (req.method === 'GetHotkeyForQQMusicPC') return jsonRes(envelope({ ret_code: 0, vec_hotkey: [] }));
+    if (req.method === 'CgiGetDiss') {
+      return jsonRes(envelope({
+        dirinfo: { title: 'Owned', host_nick: 'OwnerNick' },
+        total_song_num: 12,
+        hasmore: 0,
+        songlist: [{ id: 1, mid: 'S1', title: 'Track', interval: 100, album: { mid: 'AL1' }, singer: [] }],
+      }));
+    }
+    throw new Error(`Unexpected: ${url} ${req.method}`);
+  };
+  const sr = await plugin.search({ query: 'pmid', kind: 'tracks', offset: 0 });
+  assert.equal(sr.tracks[0].album.id, '');
+  assert.match(sr.tracks[0].album.imageUrl, /T002R500x500M000PHOTO_1\.jpg/);
+
+  const me = await plugin.browse({ page: 'me' });
+  assert.equal(me.sections[0].title, 'My Playlists');
+  assert.equal(me.sections[0].playlists[0].id, '555');
+
+  storage.set('qqmusic.auth.v1', signedSession);
+  const ownedPl = await plugin.playlist({ id: '555' });
+  assert.equal(ownedPl.trackCount, 12);
+  assert.equal(ownedPl.owner, 'OwnerNick');
 });

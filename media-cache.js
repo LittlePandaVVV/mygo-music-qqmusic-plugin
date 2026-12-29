@@ -104,7 +104,7 @@ export function getLoudness(mid, nowMs = Date.now()) {
 }
 
 export function rememberLoudness(mid, gain, peak, nowMs = Date.now()) {
-  if (!mid) return;
+  if (!mid || gain == null || gain === '' || peak == null || peak === '') return;
   const g = Number(gain);
   const p = Number(peak);
   if (!Number.isFinite(g) || !Number.isFinite(p) || p < 0) return;
@@ -136,13 +136,15 @@ export function rememberTrackRaw(raw, { fromDetail = false } = {}) {
   const sizeFlac = toOptionalSize(file?.size_flac ?? t.sizeflac) ?? prev.sizeFlac;
   const sizeHires = toOptionalSize(file?.size_hires ?? t.sizehires) ?? prev.sizeHires;
   const vol = t.volume && typeof t.volume === 'object' ? t.volume : null;
-  const hasRawVol = Boolean(vol && Number.isFinite(Number(vol.gain)) && Number.isFinite(Number(vol.peak)) && Number(vol.peak) >= 0);
+  const rawGain = vol && vol.gain != null && vol.gain !== '' ? Number(vol.gain) : NaN;
+  const rawPeak = vol && vol.peak != null && vol.peak !== '' ? Number(vol.peak) : NaN;
+  const hasRawVol = Boolean(Number.isFinite(rawGain) && Number.isFinite(rawPeak) && rawPeak >= 0 && (fromDetail || rawPeak > 0 || rawGain !== 0));
   let gain = prev.gain;
   let peak = prev.peak;
   let hasLoudness = Boolean(prev.hasLoudness);
   if (hasRawVol) {
-    gain = Number(vol.gain);
-    peak = Number(vol.peak);
+    gain = rawGain;
+    peak = rawPeak;
     hasLoudness = true;
     rememberLoudness(mid, gain, peak);
   } else if (fromDetail) {
@@ -207,7 +209,7 @@ export function validStreamDomain(raw) {
 }
 
 function isWebSocketStyleHost(raw) {
-  return /^https?:\/\/ws\b/i.test(raw) || /^http:\/\/ws/i.test(raw);
+  return /^https?:\/\/ws/i.test(raw);
 }
 
 async function fetchWithTimeout(fetchImpl, url, init = {}, timeoutMs = PROBE_TIMEOUT_MS) {
@@ -337,14 +339,63 @@ export function parseFLACStreamInfo(bytes) {
   return { sampleRate, channels, bitsPerSample };
 }
 
+const HIRES_INSPECT_LIMIT = 65536;
+
+async function cancelBody(res) {
+  if (res && res.body && typeof res.body.cancel === 'function') {
+    try { await res.body.cancel(); } catch { /* ignore */ }
+  }
+}
+
+async function readPrefix(res, maxBytes = HIRES_INSPECT_LIMIT) {
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (total < maxBytes) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || !value.byteLength) continue;
+        const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+        const remaining = maxBytes - total;
+        chunks.push(chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk);
+        total += Math.min(chunk.byteLength, remaining);
+      }
+    } finally {
+      try { await reader.cancel(); } catch { /* ignore */ }
+    }
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) { out.set(c, offset); offset += c.byteLength; }
+    return out;
+  }
+  // Fallback for hosts without ReadableStream: refuse unbounded full-file 200 OK reads.
+  if (res.status === 200) {
+    const contentLen = Number(res.headers?.get?.('content-length')) || 0;
+    if (!contentLen || contentLen > maxBytes) {
+      await cancelBody(res);
+      return null;
+    }
+  }
+  const buf = new Uint8Array(await res.arrayBuffer());
+  return buf.subarray(0, maxBytes);
+}
+
 export async function inspectHiResFLAC(url, fetchImpl = globalThis.fetch) {
   if (!validStreamDomain(url)) return null;
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 5000) : null;
   try {
-    const res = await fetchWithTimeout(fetchImpl, url, {
+    const res = await fetchImpl(url, {
       method: 'GET',
       headers: { Range: 'bytes=0-65535', 'User-Agent': MOBILE_UA },
-    }, 5000);
-    if (!res || (res.status !== 200 && res.status !== 206)) return null;
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    if (!res || (res.status !== 200 && res.status !== 206)) {
+      await cancelBody(res);
+      return null;
+    }
     let totalSize = 0;
     if (res.status === 200) {
       totalSize = Number(res.headers?.get?.('content-length')) || 0;
@@ -355,11 +406,14 @@ export async function inspectHiResFLAC(url, fetchImpl = globalThis.fetch) {
         totalSize = Number(range.slice(slash + 1)) || 0;
       }
     }
-    const buf = new Uint8Array(await res.arrayBuffer());
-    const info = parseFLACStreamInfo(buf.subarray(0, 65536));
+    const buf = await readPrefix(res, HIRES_INSPECT_LIMIT);
+    if (!buf) return null;
+    const info = parseFLACStreamInfo(buf);
     if (!info || info.bitsPerSample < 24 || info.sampleRate < 44100) return null;
     return { info, size: totalSize };
   } catch {
     return null;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
   }
 }

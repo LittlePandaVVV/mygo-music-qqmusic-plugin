@@ -11409,7 +11409,15 @@ function object(value) {
   }
 }
 function checked(body, name) {
-  if (!body || body.code !== 0 || !body[name] || body[name].code !== 0 || (body[name].subcode || 0) !== 0 || !body[name].data) throw new Error("QQ Music rejected or malformed login response");
+  if (!body || typeof body.code !== "number" || !body[name] || typeof body[name].code !== "number") throw new Error("QQ Music rejected or malformed login response");
+  const code = body[name].code || body[name].subcode || 0;
+  if (body.code !== 0 || code !== 0) {
+    const err = new Error("QQ Music rejected or malformed login response: " + body.code + "/" + code);
+    err.qqGlobalCode = body.code;
+    err.qqCode = code;
+    throw err;
+  }
+  if (!body[name].data) throw new Error("QQ Music rejected or malformed login response");
   return body[name].data;
 }
 function session2(data, d) {
@@ -11419,7 +11427,11 @@ function session2(data, d) {
   const created = Number(data.musickeyCreateTime) || 0, expires = Number(data.keyExpiresIn) || 0;
   if (created > 0 && expires > 0 && Date.now() / 1e3 >= created + expires) throw new Error("Expired WeChat credential");
   const result = { musicid: String(id), musickey: data.musickey, loginType: 1, device: d };
-  for (const k of ["openid", "refresh_token", "unionid", "refresh_key", "nick", "logo", "encryptUin", "musickeyCreateTime", "keyExpiresIn"]) if (data[k] !== void 0) result[k] = data[k];
+  for (const k of ["openid", "refresh_token", "unionid", "refresh_key", "nick", "logo", "encryptUin"]) if (data[k] !== void 0) result[k] = data[k];
+  for (const k of ["musickeyCreateTime", "keyExpiresIn"]) {
+    const n = Number(data[k]);
+    if (Number.isSafeInteger(n) && n > 0) result[k] = n;
+  }
   return result;
 }
 async function request(fetch2, url, options = {}) {
@@ -14222,11 +14234,20 @@ async function decodeQR(input) {
 }
 
 // wechat-host.js
+function setCookies(headers) {
+  if (!headers) return [];
+  if (typeof headers.getSetCookie === "function") {
+    const list = headers.getSetCookie();
+    if (list.length) return list;
+  }
+  const raw = typeof headers.get === "function" ? headers.get("set-cookie") : "";
+  return raw ? raw.split(/,(?=\s*[^\s;,=]+=)/) : [];
+}
 async function wechatRandom(fetch2, md52) {
   const url = "https://xui.ptlogin2.qq.com/ssl/ptqrshow?appid=716027609&e=2&l=M&s=3&d=72&v=4&daid=383&pt_3rd_aid=100497308&u1=https%3A%2F%2Fgraph.qq.com%2Foauth2.0%2Flogin_jump&t=" + Math.random();
   const response = await fetch2(url);
   if (!response.ok) throw new Error("Could not initialize WeChat login");
-  const headers = response.headers.getSetCookie();
+  const headers = setCookies(response.headers);
   const value = headers.map((v) => /^qrsig=([^;]+)/i.exec(v)).find(Boolean)?.[1];
   if (!value || value.length < 64) throw new Error("Could not initialize WeChat login");
   await response.arrayBuffer();
@@ -14250,7 +14271,7 @@ function wechatCookieFetch(fetch2) {
       if (values.length) headers.Cookie = values.join("; ");
     }
     const response = await fetch2(address, { ...options, headers });
-    if (isWechat && typeof response.headers.getSetCookie === "function") for (const line of response.headers.getSetCookie()) {
+    if (isWechat) for (const line of setCookies(response.headers)) {
       const parts = line.split(";"), pair = parts.shift(), split = pair.indexOf("=");
       if (split < 1) continue;
       const name = pair.slice(0, split).trim(), value = pair.slice(split + 1).trim();
@@ -14919,7 +14940,7 @@ function getLoudness(mid, nowMs = Date.now()) {
   return { gain: entry.gain, peak: entry.peak };
 }
 function rememberLoudness(mid, gain, peak, nowMs = Date.now()) {
-  if (!mid) return;
+  if (!mid || gain == null || gain === "" || peak == null || peak === "") return;
   const g = Number(gain);
   const p = Number(peak);
   if (!Number.isFinite(g) || !Number.isFinite(p) || p < 0) return;
@@ -14949,13 +14970,15 @@ function rememberTrackRaw(raw, { fromDetail = false } = {}) {
   const sizeFlac = toOptionalSize(file?.size_flac ?? t.sizeflac) ?? prev.sizeFlac;
   const sizeHires = toOptionalSize(file?.size_hires ?? t.sizehires) ?? prev.sizeHires;
   const vol = t.volume && typeof t.volume === "object" ? t.volume : null;
-  const hasRawVol = Boolean(vol && Number.isFinite(Number(vol.gain)) && Number.isFinite(Number(vol.peak)) && Number(vol.peak) >= 0);
+  const rawGain = vol && vol.gain != null && vol.gain !== "" ? Number(vol.gain) : NaN;
+  const rawPeak = vol && vol.peak != null && vol.peak !== "" ? Number(vol.peak) : NaN;
+  const hasRawVol = Boolean(Number.isFinite(rawGain) && Number.isFinite(rawPeak) && rawPeak >= 0 && (fromDetail || rawPeak > 0 || rawGain !== 0));
   let gain = prev.gain;
   let peak = prev.peak;
   let hasLoudness = Boolean(prev.hasLoudness);
   if (hasRawVol) {
-    gain = Number(vol.gain);
-    peak = Number(vol.peak);
+    gain = rawGain;
+    peak = rawPeak;
     hasLoudness = true;
     rememberLoudness(mid, gain, peak);
   } else if (fromDetail) {
@@ -15016,7 +15039,7 @@ function validStreamDomain(raw) {
   return host2 === "qqmusic.qq.com" || host2.endsWith(".qqmusic.qq.com") || host2.endsWith(".qq.com");
 }
 function isWebSocketStyleHost(raw) {
-  return /^https?:\/\/ws\b/i.test(raw) || /^http:\/\/ws/i.test(raw);
+  return /^https?:\/\/ws/i.test(raw);
 }
 async function fetchWithTimeout(fetchImpl, url, init = {}, timeoutMs = PROBE_TIMEOUT_MS) {
   if (typeof AbortController !== "function") return fetchImpl(url, init);
@@ -15130,14 +15153,68 @@ function parseFLACStreamInfo(bytes2) {
   const bitsPerSample = ((b12 & 1) << 4 | b13 >>> 4) + 1;
   return { sampleRate, channels, bitsPerSample };
 }
+var HIRES_INSPECT_LIMIT = 65536;
+async function cancelBody(res) {
+  if (res && res.body && typeof res.body.cancel === "function") {
+    try {
+      await res.body.cancel();
+    } catch {
+    }
+  }
+}
+async function readPrefix(res, maxBytes = HIRES_INSPECT_LIMIT) {
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (total < maxBytes) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || !value.byteLength) continue;
+        const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+        const remaining = maxBytes - total;
+        chunks.push(chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk);
+        total += Math.min(chunk.byteLength, remaining);
+      }
+    } finally {
+      try {
+        await reader.cancel();
+      } catch {
+      }
+    }
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+      out.set(c, offset);
+      offset += c.byteLength;
+    }
+    return out;
+  }
+  if (res.status === 200) {
+    const contentLen = Number(res.headers?.get?.("content-length")) || 0;
+    if (!contentLen || contentLen > maxBytes) {
+      await cancelBody(res);
+      return null;
+    }
+  }
+  const buf = new Uint8Array(await res.arrayBuffer());
+  return buf.subarray(0, maxBytes);
+}
 async function inspectHiResFLAC(url, fetchImpl = globalThis.fetch) {
   if (!validStreamDomain(url)) return null;
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 5e3) : null;
   try {
-    const res = await fetchWithTimeout(fetchImpl, url, {
+    const res = await fetchImpl(url, {
       method: "GET",
-      headers: { Range: "bytes=0-65535", "User-Agent": MOBILE_UA }
-    }, 5e3);
-    if (!res || res.status !== 200 && res.status !== 206) return null;
+      headers: { Range: "bytes=0-65535", "User-Agent": MOBILE_UA },
+      ...controller ? { signal: controller.signal } : {}
+    });
+    if (!res || res.status !== 200 && res.status !== 206) {
+      await cancelBody(res);
+      return null;
+    }
     let totalSize = 0;
     if (res.status === 200) {
       totalSize = Number(res.headers?.get?.("content-length")) || 0;
@@ -15148,12 +15225,15 @@ async function inspectHiResFLAC(url, fetchImpl = globalThis.fetch) {
         totalSize = Number(range.slice(slash + 1)) || 0;
       }
     }
-    const buf = new Uint8Array(await res.arrayBuffer());
-    const info = parseFLACStreamInfo(buf.subarray(0, 65536));
+    const buf = await readPrefix(res, HIRES_INSPECT_LIMIT);
+    if (!buf) return null;
+    const info = parseFLACStreamInfo(buf);
     if (!info || info.bitsPerSample < 24 || info.sampleRate < 44100) return null;
     return { info, size: totalSize };
   } catch {
     return null;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
   }
 }
 
@@ -15211,6 +15291,8 @@ function createBrowse({
   searchTracks,
   getOwnedPlaylists,
   qqReadSession: qqReadSession2 = () => null,
+  activeSession = null,
+  refreshSession = null,
   knownTrack: knownTrack2 = () => null,
   enableHotComments = false,
   t = (value) => value
@@ -15848,7 +15930,7 @@ function createBrowse({
     ]);
     const tracks = tracksOf(songsRes.entries);
     const albums = albumsRes.entries.map((entry) => {
-      const enriched = { ...entry, mid: entry.mid || entry.albummid || entry.album_mid || entry.pmid };
+      const enriched = { ...entry, mid: entry.mid || entry.albummid || entry.album_mid || entry.albumMid || entry.albumMID };
       if (typeof albumOf2 === "function") return albumOf2(enriched);
       const mid = String(enriched.mid || "");
       return {
@@ -15886,7 +15968,7 @@ function createBrowse({
       hotSearches().catch(() => [])
     ]);
     const albums = (albumsRes?.entries || []).map((entry) => {
-      const enriched = { ...entry, mid: entry.mid || entry.albummid || entry.album_mid || entry.pmid };
+      const enriched = { ...entry, mid: entry.mid || entry.albummid || entry.album_mid || entry.albumMid || entry.albumMID };
       return typeof albumOf2 === "function" ? albumOf2(enriched) : { id: String(enriched.mid || ""), name: entry.albumname || "" };
     }).filter((a) => a.id);
     const sections = [];
@@ -15923,10 +16005,11 @@ function createBrowse({
       }
     ];
     sections.push({ title: t("Explore"), links });
+    const activeProfile = profile && (!profile.id || profile.id === s.musicid) ? profile : null;
     return {
-      title: profile?.name || s.nick || s.musicid,
+      title: activeProfile?.name || s.nick || s.musicid,
       subtitle: tier ? `${tier} \xB7 QQ ${s.musicid}` : `QQ ${s.musicid}`,
-      imageUrl: upgradeCover(profile?.imageUrl || s.logo || ""),
+      imageUrl: upgradeCover(activeProfile?.imageUrl || s.logo || ""),
       sections
     };
   }
@@ -16053,8 +16136,11 @@ function createBrowse({
         }
         appendTracks(res.page.tracks);
         rawOffset += res.page.rawCount;
-        if (!res.page.hasMore || res.page.rawCount < pageSize2 || total > 0 && rawOffset >= total) {
+        if (!res.page.hasMore || total > 0 && rawOffset >= total) {
           done = true;
+          break;
+        }
+        if (res.page.rawCount < pageSize2) {
           break;
         }
       }
@@ -16199,13 +16285,26 @@ function createBrowse({
     };
   }
   async function readCommentRPC(method, param) {
-    const s = qqReadSession2();
+    const s = typeof activeSession === "function" ? await activeSession() : qqReadSession2();
     if (s && typeof rpcRaw2 === "function") {
-      const { comm: comm2, headers } = commentWK17(s);
+      const send = (cur) => {
+        const { comm: comm2, headers } = commentWK17(cur);
+        return rpcRaw2("music.globalComment.CommentRead", method, param, comm2, headers);
+      };
       try {
-        return await rpcRaw2("music.globalComment.CommentRead", method, param, comm2, headers);
+        return await send(s);
       } catch (err) {
-        if (!(err.qqGlobalCode === 0 && [1e3, 104400, 104401].includes(err.qqCode))) throw err;
+        if (err.qqGlobalCode === 0 && [1e3, 104400, 104401].includes(err.qqCode)) {
+          if (typeof refreshSession === "function") {
+            try {
+              const refreshed = await refreshSession(s);
+              if (refreshed) return await send(refreshed);
+            } catch {
+            }
+          }
+        } else {
+          throw err;
+        }
       }
     }
     if (typeof rpcRaw2 === "function") {
@@ -16226,6 +16325,7 @@ function createBrowse({
     return mapped;
   }
   async function comments2({ trackId, offset = 0 }) {
+    const epoch = shelfCacheEpoch;
     const key = idOf(trackId);
     if (!key || !Number.isInteger(offset) || offset < 0) unavailable("Invalid comment request");
     let cursor = offset ? cursors.get(key)?.get(offset) : null;
@@ -16300,25 +16400,49 @@ function createBrowse({
       cursor = { thread: cursor.thread, sequence, page: cursor.page + 1, total, version: data.TotalVer ?? "0", seen };
     } while (!items.length && !hotComments.length && more);
     const combined = hotComments.length ? [...hotComments, ...items] : items;
-    if (!offset) cursors.set(key, /* @__PURE__ */ new Map());
-    if (more) cursors.get(key).set(offset + combined.length, cursor);
+    if (epoch === shelfCacheEpoch) {
+      let byOffset = offset ? cursors.get(key) : null;
+      if (!offset) {
+        byOffset = /* @__PURE__ */ new Map();
+        cursors.set(key, byOffset);
+      }
+      if (more && byOffset) byOffset.set(offset + combined.length, cursor);
+    }
     return { comments: combined, total: Math.max(total, combined.length), more };
   }
   async function likeComment2({ commentId, on }) {
     const id = String(commentId || "").trim();
     if (!id) throw new Error("Invalid comment ID");
     if (typeof on !== "boolean") throw new Error("Invalid comment liked state");
-    const s = qqReadSession2();
+    const s = typeof activeSession === "function" ? await activeSession() : qqReadSession2();
     if (!s) needSignIn();
     if (typeof rpcRaw2 !== "function") throw new Error("Comment write transport unavailable");
-    const { comm: comm2, headers } = commentWK17(s);
-    const data = await rpcRaw2(
-      "GlobalComment.GlobalCommentWriteServer",
-      "UpdateHotComment",
-      { comment_id: id, type: on ? 3 : 4, uin: s.musicid },
-      comm2,
-      headers
-    );
+    const send = (cur) => {
+      const { comm: comm2, headers } = commentWK17(cur);
+      return rpcRaw2(
+        "GlobalComment.GlobalCommentWriteServer",
+        "UpdateHotComment",
+        { comment_id: id, type: on ? 3 : 4, uin: cur.musicid },
+        comm2,
+        headers
+      );
+    };
+    let data;
+    try {
+      data = await send(s);
+    } catch (err) {
+      if (err.qqGlobalCode === 0 && [1e3, 104400, 104401].includes(err.qqCode) && typeof refreshSession === "function") {
+        let refreshed = null;
+        try {
+          refreshed = await refreshSession(s);
+        } catch {
+        }
+        if (refreshed) data = await send(refreshed);
+        else throw err;
+      } else {
+        throw err;
+      }
+    }
     const code = Number(data?.code);
     const subcode = data?.subcode != null ? Number(data.subcode) : 0;
     if (!Number.isFinite(code) || code !== 0 || subcode !== 0) {
@@ -16399,8 +16523,11 @@ function canRefreshWechat(session3) {
   return Boolean(session3 && session3.loginType === 1 && (session3.refresh_key || session3.refresh_token) && session3.device);
 }
 function isLocallyExpired(session3) {
+  if (!session3) return false;
+  const created = Number(session3.musickeyCreateTime);
+  const expires = Number(session3.keyExpiresIn);
   return Boolean(
-    session3 && session3.musickeyCreateTime > 0 && session3.keyExpiresIn > 0 && Date.now() / 1e3 >= session3.musickeyCreateTime + session3.keyExpiresIn - 60
+    Number.isFinite(created) && created > 0 && Number.isFinite(expires) && expires > 0 && Date.now() / 1e3 >= created + expires - 60
   );
 }
 function qqAuthError(message, code) {
@@ -16433,19 +16560,26 @@ function qqAuthContext(session3 = qqReadSession()) {
 }
 async function refreshStoredSession(prior) {
   if (!canRefreshWechat(prior)) return null;
-  if (refreshInFlight) return refreshInFlight;
-  refreshInFlight = (async () => {
+  const latest = qqReadSession();
+  if (!latest || latest.musicid !== prior.musicid) return null;
+  if (latest.musickey !== prior.musickey) return latest;
+  if (refreshInFlight && refreshInFlight.musicid === prior.musicid && refreshInFlight.musickey === prior.musickey) {
+    return refreshInFlight.promise;
+  }
+  const entry = { musicid: prior.musicid, musickey: prior.musickey, promise: null };
+  entry.promise = (async () => {
     const next = await refreshWechatSession(prior, fetch);
     const current = qqReadSession();
     if (current && current.musicid === prior.musicid && current.musickey === prior.musickey) {
       host.storage.set(qqAuthStorageKey, next);
       return next;
     }
-    return current;
+    return current && current.musicid === prior.musicid ? current : null;
   })().finally(() => {
-    refreshInFlight = null;
+    if (refreshInFlight === entry) refreshInFlight = null;
   });
-  return refreshInFlight;
+  refreshInFlight = entry;
+  return entry.promise;
 }
 async function activeStoredSession() {
   const s = qqReadSession();
@@ -16534,12 +16668,22 @@ async function rpcBatch(requests, comm2, extraHeaders = {}) {
   }
   return out;
 }
+function commWithSession(comm2, session3, auth) {
+  if (!comm2) return auth?.comm || { ct: 24, cv: 0 };
+  if (!session3) return comm2;
+  const updated = { ...comm2 };
+  if ("authst" in updated) updated.authst = session3.musickey;
+  if ("qq" in updated) updated.qq = session3.musicid;
+  if ("tmeLoginType" in updated) updated.tmeLoginType = session3.loginType;
+  if ("uin" in updated && updated.uin !== "0" && updated.uin !== 0) updated.uin = session3.musicid;
+  return updated;
+}
 async function rpc(module, method, param, comm2, extraReq = null, onExtra = null) {
   const useAuth = module !== "music.globalComment.CommentRead";
-  let session3 = useAuth ? await activeStoredSession() : null;
+  const session3 = useAuth ? await activeStoredSession() : null;
   const send = (s) => {
     const auth = s ? qqAuthContext(s) : null;
-    const effectiveComm = comm2 || auth?.comm || { ct: 24, cv: 0 };
+    const effectiveComm = commWithSession(comm2, s, auth);
     const reqHeaders = auth ? { "User-Agent": MOBILE_UA, Cookie: auth.cookie } : { "User-Agent": WEB_UA };
     return rpcRaw(module, method, param, effectiveComm, reqHeaders, extraReq, onExtra);
   };
@@ -16560,9 +16704,19 @@ async function qqAuthRpc(module, method, param, explicitSession, { allowRefresh 
   const usingStored = explicitSession === void 0;
   let session3 = usingStored ? await activeStoredSession() : explicitSession;
   const stored = usingStored ? session3 : qqReadSession();
-  const canRetryStored = allowRefresh ?? Boolean(
-    usingStored || stored && session3 && stored.musicid === session3.musicid && stored.musickey === session3.musickey
-  );
+  const sameStoredAccount = Boolean(stored && session3 && stored.musicid === session3.musicid);
+  if (!usingStored && allowRefresh !== false && sameStoredAccount) {
+    if (stored.musickey !== session3.musickey) {
+      session3 = stored;
+    } else if (isLocallyExpired(stored) && canRefreshWechat(stored)) {
+      try {
+        const refreshed = await refreshStoredSession(stored);
+        if (refreshed) session3 = refreshed;
+      } catch {
+      }
+    }
+  }
+  const canRetryStored = allowRefresh ?? Boolean(usingStored || sameStoredAccount);
   const send = (s) => {
     const auth = qqAuthContext(s);
     if (!auth) throw qqAuthError("Sign in to QQ Music", "signIn");
@@ -16582,10 +16736,18 @@ async function qqAuthRpc(module, method, param, explicitSession, { allowRefresh 
   }
 }
 async function cgi(path, params) {
-  const query3 = Object.entries({ ...params, format: "json", outCharset: "utf-8" }).map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join("&");
   const session3 = await activeStoredSession();
   const send = async (s) => {
     const auth = s ? qqAuthContext(s) : null;
+    const resolved = { ...params };
+    if (s) {
+      if ("g_tk" in resolved || "g_tk_new_20200303" in resolved) {
+        const token = String(hash332(s.musickey, 5381));
+        if ("g_tk" in resolved) resolved.g_tk = token;
+        if ("g_tk_new_20200303" in resolved) resolved.g_tk_new_20200303 = token;
+      }
+    }
+    const query3 = Object.entries({ ...resolved, format: "json", outCharset: "utf-8" }).map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join("&");
     const response = await fetch(`https://c.y.qq.com${path}?${query3}`, {
       headers: {
         Referer: "https://y.qq.com/",
@@ -16627,32 +16789,35 @@ function albumCover(mid) {
   return mid ? `https://y.gtimg.cn/music/photo_new/T002R500x500M000${mid}.jpg?max_age=2592000` : "";
 }
 function artistOf(a = {}) {
-  const mid = a.mid || a.singermid || a.singer_mid || a.singerMid || a.singerMID || "";
-  const pic = a.singerPic || a.singer_pic || a.pic || "";
+  const obj = a && typeof a === "object" ? a : {};
+  const mid = obj.mid || obj.singermid || obj.singer_mid || obj.singerMid || obj.singerMID || "";
+  const pic = obj.singerPic || obj.singer_pic || obj.pic || "";
   return {
     id: String(mid),
-    name: a.name || a.singername || a.singer_name || a.singerName || "",
+    name: obj.name || obj.singername || obj.singer_name || obj.singerName || "",
     imageUrl: pic ? upgradeCover(pic) : artistCover(mid)
   };
 }
 function albumOf(a = {}) {
-  const mid = a.mid || a.albummid || a.album_mid || a.albumMid || a.albumMID || a.pmid || "";
-  const pic = a.albumPic || a.picurl || a.picUrl || a.albumPicUrl || "";
-  const singers = a.singer || a.singer_list || a.singers;
-  const artists = Array.isArray(singers) ? singers.map(artistOf) : [];
-  if (!artists.length && (a.singerName || a.singername || a.singer_name)) {
+  const obj = a && typeof a === "object" ? a : {};
+  const mid = obj.mid || obj.albummid || obj.album_mid || obj.albumMid || obj.albumMID || "";
+  const picMid = obj.pmid || mid;
+  const pic = obj.albumPic || obj.picurl || obj.picUrl || obj.albumPicUrl || "";
+  const singers = obj.singer || obj.singer_list || obj.singers;
+  const artists = Array.isArray(singers) ? singers.filter(Boolean).map(artistOf) : [];
+  if (!artists.length && (obj.singerName || obj.singername || obj.singer_name)) {
     artists.push({
-      id: String(a.singermid || a.singerMid || a.singer_mid || ""),
-      name: a.singerName || a.singername || a.singer_name,
-      imageUrl: artistCover(a.singermid || a.singerMid || a.singer_mid || "")
+      id: String(obj.singermid || obj.singerMid || obj.singer_mid || ""),
+      name: obj.singerName || obj.singername || obj.singer_name,
+      imageUrl: artistCover(obj.singermid || obj.singerMid || obj.singer_mid || "")
     });
   }
   return {
     id: String(mid),
-    name: a.name || a.title || a.albumname || a.album_name || a.albumName || "",
-    imageUrl: pic ? upgradeCover(pic) : albumCover(mid),
+    name: obj.name || obj.title || obj.albumname || obj.album_name || obj.albumName || "",
+    imageUrl: pic ? upgradeCover(pic) : albumCover(picMid),
     artists,
-    released: releaseDate(a.publicTime || a.aDate || a.time_public || a.release_time || a.publishDate || a.pubtime)
+    released: releaseDate(obj.publicTime || obj.aDate || obj.time_public || obj.release_time || obj.publishDate || obj.pubtime)
   };
 }
 function releaseDate(value) {
@@ -16680,8 +16845,8 @@ function trackOf(raw) {
   const album2 = albumOf(rawAlbum);
   if (Array.isArray(t.vs) && t.vs[1]) {
     album2.imageUrl = `https://y.gtimg.cn/music/photo_new/T062R500x500M000${t.vs[1]}.jpg?max_age=2592000`;
-  } else if (!album2.imageUrl && rawAlbum?.pmid) {
-    album2.imageUrl = albumCover(rawAlbum.pmid);
+  } else if (!album2.imageUrl && (rawAlbum?.pmid || t.pmid)) {
+    album2.imageUrl = albumCover(rawAlbum?.pmid || t.pmid);
   }
   const track = {
     id: String(mid),
@@ -17112,7 +17277,8 @@ async function qqAccountFor(session3) {
     imageUrl: upgradeCover(info.headurl || info.logo || info.avatarUrl || info.avatar || ""),
     page: "me"
   };
-  lastAccountProfile = profile;
+  const current = qqReadSession();
+  if (current && current.musicid === session3.musicid) lastAccountProfile = profile;
   return profile;
 }
 async function qqFinishSignIn(value) {
@@ -17121,6 +17287,7 @@ async function qqFinishSignIn(value) {
   const profile = await qqAccountFor(session3);
   const prev = qqReadSession();
   host.storage.set(qqAuthStorageKey, session3);
+  lastAccountProfile = profile;
   if (!prev || prev.musicid !== session3.musicid) clearMediaCaches2();
   return profile;
 }
@@ -17143,25 +17310,29 @@ async function signIn() {
   return qqFinishSignIn(await qqSignIn(deps));
 }
 async function account() {
-  let session3 = qqReadSession();
-  if (!session3) return null;
+  const initial = qqReadSession();
+  if (!initial) return null;
   try {
-    return await qqAccountFor(session3);
+    return await qqAccountFor(initial);
   } catch (error) {
     if (isCredentialRejection(error)) {
-      if (canRefreshWechat(session3)) {
+      let rejected = initial;
+      if (canRefreshWechat(initial)) {
         try {
-          session3 = await refreshWechatSession(session3, fetch);
-          const profile = await qqAccountFor(session3);
-          host.storage.set(qqAuthStorageKey, session3);
-          return profile;
+          const refreshed = await refreshStoredSession(initial);
+          if (!refreshed) return null;
+          rejected = refreshed;
+          return await qqAccountFor(refreshed);
         } catch (refreshError) {
           if (!isCredentialRejection(refreshError)) throw refreshError;
         }
       }
-      host.storage.remove(qqAuthStorageKey);
-      lastAccountProfile = null;
-      clearMediaCaches2();
+      const current = qqReadSession();
+      if (current && current.musicid === rejected.musicid && current.musickey === rejected.musickey) {
+        host.storage.remove(qqAuthStorageKey);
+        lastAccountProfile = null;
+        clearMediaCaches2();
+      }
       return null;
     }
     throw error;
@@ -17191,8 +17362,10 @@ var qqBrowse = createBrowse({
   trackOf,
   albumOf,
   searchTracks: async (query3) => (await search({ query: query3, kind: "tracks", offset: 0 })).tracks || [],
-  getOwnedPlaylists: async () => (await qqLibrary.playlists()).filter((p) => p.mine),
+  getOwnedPlaylists: async () => (await qqLibrary.ownedPlaylists()).filter((p) => p.mine),
   qqReadSession,
+  activeSession: activeStoredSession,
+  refreshSession: refreshStoredSession,
   knownTrack,
   enableHotComments: true,
   t: translate
@@ -17285,7 +17458,7 @@ var comments = qqBrowse.comments;
 var likeComment = qqBrowse.likeComment;
 var playHistoryGuid = String(Math.floor(Math.random() * 9e17) + 1e17);
 async function played({ id }) {
-  const session3 = await activeStoredSession();
+  let session3 = await activeStoredSession();
   if (!session3 || !id) return;
   let songId = knownTrack(id)?.songId;
   if (!songId) {
@@ -17294,26 +17467,35 @@ async function played({ id }) {
     if (!t || (t.mid || t.songmid) !== id) return;
     rememberTrackRaw(t);
     songId = Number(t.id ?? t.songid ?? t.songId);
+    const latest = qqReadSession();
+    if (!latest || latest.musicid !== session3.musicid) return;
+    session3 = latest;
   }
   if (!Number.isSafeInteger(songId) || songId <= 0) return;
-  const comm2 = {
-    format: "json",
-    ct: 20,
-    cv: 2276,
-    platform: "wk_v17",
-    uin: session3.musicid,
-    guid: playHistoryGuid
-  };
-  const hdrs = {
-    "User-Agent": MOBILE_UA,
-    Cookie: `uin=o${session3.musicid}; qm_keyst=${session3.musickey}; qqmusic_key=${session3.musickey}`
-  };
   const ts = Math.floor(Date.now() / 1e3);
+  const sendReport = async (module, method, param) => {
+    const invoke = (s) => rpcRaw(
+      module,
+      method,
+      param,
+      { format: "json", ct: 20, cv: 2276, platform: "wk_v17", uin: s.musicid, guid: playHistoryGuid },
+      { "User-Agent": MOBILE_UA, Cookie: `uin=o${s.musicid}; qm_keyst=${s.musickey}; qqmusic_key=${s.musickey}` }
+    );
+    try {
+      return await invoke(session3);
+    } catch (error) {
+      if (isCredentialRejection(error) && canRefreshWechat(session3)) {
+        const refreshed = await refreshStoredSession(session3).catch(() => null);
+        if (refreshed) return invoke(refreshed);
+      }
+      return null;
+    }
+  };
   await Promise.all([
-    rpcRaw("music.musicasset.PlayRecentlyWrite", "ReportPlayRecentlyInfo", {
+    sendReport("music.musicasset.PlayRecentlyWrite", "ReportPlayRecentlyInfo", {
       data: [{ id: String(songId), lastTime: ts, listenCnt: 1, type: 2 }]
-    }, comm2, hdrs).catch(() => null),
-    rpcRaw("music.richFlag.listening", "ListeningMusicReport", { songId, songType: 0 }, comm2, hdrs).catch(() => null)
+    }).catch(() => null),
+    sendReport("music.richFlag.listening", "ListeningMusicReport", { songId, songType: 0 }).catch(() => null)
   ]);
 }
 function createLibrary({
@@ -17356,15 +17538,19 @@ function createLibrary({
   const hasMore = (p) => p.hasmore === true || Number(p.hasmore) === 1;
   const editable = (p) => Number(p.dirId) > 0 && Number(p.dirId) < 200 && Number(p.dirType ?? 0) === 0;
   const isLikedDir = (p) => Number(p.dirId) === 201;
-  const asPlaylist = (p, mine = false, fixed = false) => ({
-    id: String(p.tid || p.dissid || p.id || ""),
-    name: p.dirName || p.title || p.dissname || p.name || "",
-    imageUrl: upgradeCover(p.bigpicUrl || p.picUrl || p.picurl || p.coverUrl || p.logo || p.albumPicUrl || ""),
-    description: p.desc || "",
-    trackCount: Number(p.songNum || p.songnum || p.song_cnt || p.total_song_num || 0),
-    mine,
-    ...fixed ? { fixed: true } : {}
-  });
+  const asPlaylist = (p, mine = false, fixed = false) => {
+    const owner = p.host_nick || p.nickname || p.nick || p.creator?.nick || p.creator?.nickname || p.creator?.name || "";
+    return {
+      id: String(p.tid || p.dissid || p.id || ""),
+      name: p.dirName || p.title || p.dissname || p.name || "",
+      imageUrl: upgradeCover(p.bigpicUrl || p.picUrl || p.picurl || p.coverUrl || p.logo || p.albumPicUrl || ""),
+      description: p.desc || "",
+      ...owner ? { owner } : {},
+      trackCount: Number(p.total_song_num ?? p.songNum ?? p.songnum ?? p.song_cnt ?? 0) || 0,
+      mine,
+      ...fixed ? { fixed: true } : {}
+    };
+  };
   const owned = async (s) => array((await call(s, "music.musicasset.PlaylistBaseRead", "GetPlaylistByUin", { uin: s.musicid })).v_playlist, "playlists");
   async function encrypted(s) {
     if (typeof s.encryptUin === "string" && s.encryptUin) return s.encryptUin;
@@ -17496,11 +17682,7 @@ function createLibrary({
       throw new Error("Invalid playlist name");
     }
   }
-  async function playlists2() {
-    const s = await account2(true);
-    if (!s) return [];
-    const euin = await encrypted(s);
-    const rawOwned = await owned(s);
+  function mapOwnedPlaylists(rawOwned) {
     const likedLists = [];
     const otherOwn = [];
     for (const p of rawOwned) {
@@ -17512,7 +17694,18 @@ function createLibrary({
         if (mapped.id) otherOwn.push(mapped);
       }
     }
-    const own = [...likedLists, ...otherOwn];
+    return [...likedLists, ...otherOwn];
+  }
+  async function ownedPlaylists() {
+    const s = await account2(true);
+    if (!s) return [];
+    return mapOwnedPlaylists(await owned(s));
+  }
+  async function playlists2() {
+    const s = await account2(true);
+    if (!s) return [];
+    const euin = await encrypted(s);
+    const own = mapOwnedPlaylists(await owned(s));
     const saved = [];
     const seen = /* @__PURE__ */ new Set();
     for (let offset = 0; offset < 1e4; ) {
@@ -17557,7 +17750,12 @@ function createLibrary({
       const { first, tracks } = loaded;
       result = {
         ...asPlaylist(
-          { ...entry || {}, ...first.dirinfo || {}, tid: pid, total_song_num: first.total_song_num },
+          {
+            ...entry || {},
+            ...first.dirinfo || {},
+            tid: pid,
+            ...first.total_song_num != null ? { total_song_num: first.total_song_num } : {}
+          },
           likedDir || !!entry && editable(entry),
           likedDir
         ),
@@ -17742,6 +17940,7 @@ function createLibrary({
     if (await read() !== on) throw new Error("QQ Music did not confirm album saved state");
   }
   return {
+    ownedPlaylists,
     playlists: playlists2,
     playlist: playlist2,
     savePlaylist: savePlaylist2,

@@ -68,6 +68,8 @@ export function createBrowse({
   searchTracks,
   getOwnedPlaylists,
   qqReadSession = () => null,
+  activeSession = null,
+  refreshSession = null,
   knownTrack = () => null,
   enableHotComments = false,
   t = value => value,
@@ -729,7 +731,7 @@ export function createBrowse({
     ]);
     const tracks = tracksOf(songsRes.entries);
     const albums = albumsRes.entries.map(entry => {
-      const enriched = { ...entry, mid: entry.mid || entry.albummid || entry.album_mid || entry.pmid };
+      const enriched = { ...entry, mid: entry.mid || entry.albummid || entry.album_mid || entry.albumMid || entry.albumMID };
       if (typeof albumOf === 'function') return albumOf(enriched);
       const mid = String(enriched.mid || '');
       return {
@@ -770,7 +772,7 @@ export function createBrowse({
     ]);
 
     const albums = (albumsRes?.entries || []).map(entry => {
-      const enriched = { ...entry, mid: entry.mid || entry.albummid || entry.album_mid || entry.pmid };
+      const enriched = { ...entry, mid: entry.mid || entry.albummid || entry.album_mid || entry.albumMid || entry.albumMID };
       return typeof albumOf === 'function' ? albumOf(enriched) : { id: String(enriched.mid || ''), name: entry.albumname || '' };
     }).filter(a => a.id);
 
@@ -810,10 +812,11 @@ export function createBrowse({
     ];
     sections.push({ title: t('Explore'), links });
 
+    const activeProfile = profile && (!profile.id || profile.id === s.musicid) ? profile : null;
     return {
-      title: profile?.name || s.nick || s.musicid,
+      title: activeProfile?.name || s.nick || s.musicid,
       subtitle: tier ? `${tier} · QQ ${s.musicid}` : `QQ ${s.musicid}`,
-      imageUrl: upgradeCover(profile?.imageUrl || s.logo || ''),
+      imageUrl: upgradeCover(activeProfile?.imageUrl || s.logo || ''),
       sections,
     };
   }
@@ -941,8 +944,12 @@ export function createBrowse({
         }
         appendTracks(res.page.tracks);
         rawOffset += res.page.rawCount;
-        if (!res.page.hasMore || res.page.rawCount < pageSize || (total > 0 && rawOffset >= total)) {
+        if (!res.page.hasMore || (total > 0 && rawOffset >= total)) {
           done = true;
+          break;
+        }
+        // A short page shifts offsets off the fixed prefetch grid; let the sequential loop continue from rawOffset.
+        if (res.page.rawCount < pageSize) {
           break;
         }
       }
@@ -1088,13 +1095,25 @@ export function createBrowse({
   }
 
   async function readCommentRPC(method, param) {
-    const s = qqReadSession();
+    const s = typeof activeSession === 'function' ? await activeSession() : qqReadSession();
     if (s && typeof rpcRaw === 'function') {
-      const { comm, headers } = commentWK17(s);
+      const send = cur => {
+        const { comm, headers } = commentWK17(cur);
+        return rpcRaw('music.globalComment.CommentRead', method, param, comm, headers);
+      };
       try {
-        return await rpcRaw('music.globalComment.CommentRead', method, param, comm, headers);
+        return await send(s);
       } catch (err) {
-        if (!(err.qqGlobalCode === 0 && [1000, 104400, 104401].includes(err.qqCode))) throw err;
+        if (err.qqGlobalCode === 0 && [1000, 104400, 104401].includes(err.qqCode)) {
+          if (typeof refreshSession === 'function') {
+            try {
+              const refreshed = await refreshSession(s);
+              if (refreshed) return await send(refreshed);
+            } catch { /* Fall through to anonymous read below. */ }
+          }
+        } else {
+          throw err;
+        }
       }
     }
     if (typeof rpcRaw === 'function') {
@@ -1117,6 +1136,7 @@ export function createBrowse({
   }
 
   async function comments({ trackId, offset = 0 }) {
+    const epoch = shelfCacheEpoch;
     const key = idOf(trackId);
     if (!key || !Number.isInteger(offset) || offset < 0) unavailable('Invalid comment request');
     let cursor = offset ? cursors.get(key)?.get(offset) : null;
@@ -1181,8 +1201,14 @@ export function createBrowse({
     } while (!items.length && !hotComments.length && more);
 
     const combined = hotComments.length ? [...hotComments, ...items] : items;
-    if (!offset) cursors.set(key, new Map());
-    if (more) cursors.get(key).set(offset + combined.length, cursor);
+    if (epoch === shelfCacheEpoch) {
+      let byOffset = offset ? cursors.get(key) : null;
+      if (!offset) {
+        byOffset = new Map();
+        cursors.set(key, byOffset);
+      }
+      if (more && byOffset) byOffset.set(offset + combined.length, cursor);
+    }
     return { comments: combined, total: Math.max(total, combined.length), more };
   }
 
@@ -1190,18 +1216,33 @@ export function createBrowse({
     const id = String(commentId || '').trim();
     if (!id) throw new Error('Invalid comment ID');
     if (typeof on !== 'boolean') throw new Error('Invalid comment liked state');
-    const s = qqReadSession();
+    const s = typeof activeSession === 'function' ? await activeSession() : qqReadSession();
     if (!s) needSignIn();
     if (typeof rpcRaw !== 'function') throw new Error('Comment write transport unavailable');
-    const { comm, headers } = commentWK17(s);
-    // Module name must NOT carry a "music." prefix (QQ returns code 500003 if prefixed).
-    const data = await rpcRaw(
-      'GlobalComment.GlobalCommentWriteServer',
-      'UpdateHotComment',
-      { comment_id: id, type: on ? 3 : 4, uin: s.musicid },
-      comm,
-      headers,
-    );
+    const send = cur => {
+      const { comm, headers } = commentWK17(cur);
+      // Module name must NOT carry a "music." prefix (QQ returns code 500003 if prefixed).
+      return rpcRaw(
+        'GlobalComment.GlobalCommentWriteServer',
+        'UpdateHotComment',
+        { comment_id: id, type: on ? 3 : 4, uin: cur.musicid },
+        comm,
+        headers,
+      );
+    };
+    let data;
+    try {
+      data = await send(s);
+    } catch (err) {
+      if (err.qqGlobalCode === 0 && [1000, 104400, 104401].includes(err.qqCode) && typeof refreshSession === 'function') {
+        let refreshed = null;
+        try { refreshed = await refreshSession(s); } catch { /* Throw original error below. */ }
+        if (refreshed) data = await send(refreshed);
+        else throw err;
+      } else {
+        throw err;
+      }
+    }
     const code = Number(data?.code);
     const subcode = data?.subcode != null ? Number(data.subcode) : 0;
     if (!Number.isFinite(code) || code !== 0 || subcode !== 0) {

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createCipheriv, createDecipheriv, createHash, createPublicKey, publicEncrypt, constants } from 'node:crypto';
-import { wechatSignIn } from './auth-wechat.js';
+import { wechatSignIn, refreshWechatSession } from './auth-wechat.js';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -37,6 +37,32 @@ test('device envelope and complete QR exchange',async()=>{const f=fixture();cons
 test('expired QR stops without exchanging a session',async()=>{const f=fixture(['402']);await assert.rejects(wechatSignIn(f.deps),/expired/);assert.equal(f.calls.filter(c=>c.url.startsWith('https://u.y.qq.com/')).length,1);});
 test('malformed QR status fails',async()=>{const f=fixture(['oops']);await assert.rejects(wechatSignIn(f.deps),/Malformed/);});
 test('missing secure random provider fails before network',async()=>{const f=fixture();delete f.deps.randomBytes;const old=globalThis.crypto;try{Object.defineProperty(globalThis,'crypto',{value:undefined,configurable:true});await assert.rejects(wechatSignIn(f.deps),/secure randomBytes/);assert.equal(f.calls.length,0);}finally{Object.defineProperty(globalThis,'crypto',{value:old,configurable:true});}});
+test('refreshWechatSession attaches QQ error codes and normalizes numeric expiry strings', async () => {
+  const prev = {
+    musicid: '55555', musickey: 'W_old', loginType: 1, refresh_key: 'rk',
+    device: { androidId: 'a', openUdid: 'u', imei: '1', qimei: 'q16', qimei36: 'q36', uid: '1', sid: '2' },
+  };
+  const nowSec = Math.floor(Date.now() / 1000);
+  const refreshed = await refreshWechatSession(prev, async () => Response.json({
+    code: 0,
+    req: {
+      code: 0,
+      data: {
+        str_musicid: '55555',
+        musickey: 'W_new',
+        loginType: 1,
+        musickeyCreateTime: String(nowSec),
+        keyExpiresIn: '7200',
+      },
+    },
+  }));
+  assert.strictEqual(refreshed.musickeyCreateTime, nowSec);
+  assert.strictEqual(refreshed.keyExpiresIn, 7200);
+  await assert.rejects(
+    () => refreshWechatSession(prev, async () => Response.json({ code: 0, req: { code: 104401, data: {} } })),
+    err => err.qqGlobalCode === 0 && err.qqCode === 104401,
+  );
+});
 test('MoeJS compiles and runs device cryptography', {skip:!process.env.MOEJS_HOST_DIR},()=>{
   const dir=mkdtempSync(join(tmpdir(),'wechat-moejs-'));
   try {

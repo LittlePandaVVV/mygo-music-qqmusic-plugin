@@ -1,10 +1,20 @@
+function setCookies(headers) {
+  if (!headers) return [];
+  if (typeof headers.getSetCookie === 'function') {
+    const list = headers.getSetCookie();
+    if (list.length) return list;
+  }
+  const raw = typeof headers.get === 'function' ? headers.get('set-cookie') : '';
+  return raw ? raw.split(/,(?=\s*[^\s;,=]+=)/) : [];
+}
+
 // The host has no Web Crypto API. Obtain an unpredictable token from QQ over
 // HTTPS for the device-registration envelope, which is sent to Tencent itself.
 export async function wechatRandom(fetch, md5) {
   const url = 'https://xui.ptlogin2.qq.com/ssl/ptqrshow?appid=716027609&e=2&l=M&s=3&d=72&v=4&daid=383&pt_3rd_aid=100497308&u1=https%3A%2F%2Fgraph.qq.com%2Foauth2.0%2Flogin_jump&t=' + Math.random();
   const response = await fetch(url);
   if (!response.ok) throw new Error('Could not initialize WeChat login');
-  const headers = response.headers.getSetCookie();
+  const headers = setCookies(response.headers);
   const value = headers.map(v => /^qrsig=([^;]+)/i.exec(v)).find(Boolean)?.[1];
   if (!value || value.length < 64) throw new Error('Could not initialize WeChat login');
   await response.arrayBuffer();
@@ -30,7 +40,7 @@ export function wechatCookieFetch(fetch) {
       if (values.length) headers.Cookie = values.join('; ');
     }
     const response = await fetch(address, { ...options, headers });
-    if (isWechat && typeof response.headers.getSetCookie === 'function') for (const line of response.headers.getSetCookie()) {
+    if (isWechat) for (const line of setCookies(response.headers)) {
       const parts = line.split(';'), pair = parts.shift(), split = pair.indexOf('=');
       if (split < 1) continue;
       const name = pair.slice(0, split).trim(), value = pair.slice(split + 1).trim();
