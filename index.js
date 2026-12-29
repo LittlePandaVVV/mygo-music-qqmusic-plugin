@@ -15,9 +15,32 @@ import {
   selectStreamDomain,
   inspectHiResFLAC,
 } from './media-cache.js';
-import { createBrowse, recommendedPlaylists, upgradeCover, cleanShelfTitle, hash33 } from './browse.js';
+import {
+  createBrowse,
+  recommendedPlaylists,
+  upgradeCover,
+  cleanDescription,
+  cleanShelfTitle,
+  formatCount,
+  formatPlayCount,
+  prioritizeDailyPicks,
+  dedupeShelfCovers,
+  hash33,
+} from './browse.js';
 
-export { parseQRC, createBrowse, recommendedPlaylists, upgradeCover, selectStreamDomain, cleanShelfTitle };
+export {
+  parseQRC,
+  createBrowse,
+  recommendedPlaylists,
+  upgradeCover,
+  cleanDescription,
+  formatCount,
+  formatPlayCount,
+  prioritizeDailyPicks,
+  dedupeShelfCovers,
+  selectStreamDomain,
+  cleanShelfTitle,
+};
 
 const API = 'https://u.y.qq.com/cgi-bin/musicu.fcg';
 const WEB_UA = 'Mozilla/5.0';
@@ -33,6 +56,10 @@ const SUGGEST_TTL_MS = 30 * 1000;
 const SUGGEST_CACHE_LIMIT = 64;
 
 const qqAuthStorageKey = 'qqmusic.auth.v1';
+const qqRecentStorageKey = 'qqmusic.recent.v1';
+const RECENT_TRACK_LIMIT = 50;
+const trackSnapshotCache = new Map();
+const TRACK_SNAPSHOT_LIMIT = 200;
 let lastAccountProfile = null;
 let refreshInFlight = null;
 // Circuit breaker for Hi-Res RS01 probing: after 2 consecutive failures on tracks that
@@ -364,11 +391,11 @@ async function cgi(path, params) {
 }
 
 function artistCover(mid) {
-  return mid ? `https://y.gtimg.cn/music/photo_new/T001R500x500M000${mid}.jpg?max_age=2592000` : '';
+  return mid ? `https://y.gtimg.cn/music/photo_new/T001R800x800M000${mid}.jpg?max_age=2592000` : '';
 }
 
 function albumCover(mid) {
-  return mid ? `https://y.gtimg.cn/music/photo_new/T002R500x500M000${mid}.jpg?max_age=2592000` : '';
+  return mid ? `https://y.gtimg.cn/music/photo_new/T002R800x800M000${mid}.jpg?max_age=2592000` : '';
 }
 
 function artistOf(a = {}) {
@@ -385,7 +412,7 @@ function artistOf(a = {}) {
 function albumOf(a = {}) {
   const obj = a && typeof a === 'object' ? a : {};
   const mid = obj.mid || obj.albummid || obj.album_mid || obj.albumMid || obj.albumMID || '';
-  const picMid = obj.pmid || mid;
+  const picMid = obj.pmid || obj.photo?.pic_mid || mid;
   const pic = obj.albumPic || obj.picurl || obj.picUrl || obj.albumPicUrl || '';
   const singers = obj.singer || obj.singer_list || obj.singers;
   const artists = Array.isArray(singers) ? singers.filter(Boolean).map(artistOf) : [];
@@ -434,7 +461,7 @@ function trackOf(raw) {
   const album = albumOf(rawAlbum);
   // QQ stores single recording artwork in vs[1] separately from the album MID.
   if (Array.isArray(t.vs) && t.vs[1]) {
-    album.imageUrl = `https://y.gtimg.cn/music/photo_new/T062R500x500M000${t.vs[1]}.jpg?max_age=2592000`;
+    album.imageUrl = `https://y.gtimg.cn/music/photo_new/T062R800x800M000${t.vs[1]}.jpg?max_age=2592000`;
   } else if (!album.imageUrl && (rawAlbum?.pmid || t.pmid)) {
     album.imageUrl = albumCover(rawAlbum?.pmid || t.pmid);
   }
@@ -447,6 +474,13 @@ function trackOf(raw) {
     url: `https://y.qq.com/n/ryqq/songDetail/${mid}`,
   };
   if (isUnavailableTrack(t)) track.unavailable = true;
+  if (track.id && track.name) {
+    if (trackSnapshotCache.has(track.id)) trackSnapshotCache.delete(track.id);
+    else if (trackSnapshotCache.size >= TRACK_SNAPSHOT_LIMIT) {
+      trackSnapshotCache.delete(trackSnapshotCache.keys().next().value);
+    }
+    trackSnapshotCache.set(track.id, track);
+  }
   return track;
 }
 
@@ -825,23 +859,95 @@ export async function artist({ id }) {
   return { artist: result, tracks: (data.songlist || []).map(trackOf).filter(t => t.id), albums };
 }
 
+function pickStationBatch(key, all) {
+  let seen = stationSeen.get(key);
+  if (!seen) {
+    seen = new Set();
+    stationSeen.set(key, seen);
+  }
+  let pool = all.filter(t => !seen.has(t.id));
+  if (pool.length < 5) {
+    seen.clear();
+    pool = all;
+  }
+  // Fisher-Yates shuffle a shallow copy for fresh endless playback.
+  const shuffled = [...pool];
+  for (let i = shuffled.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const tmp = shuffled[i];
+    shuffled[i] = shuffled[j];
+    shuffled[j] = tmp;
+  }
+  const batch = shuffled.slice(0, 15);
+  for (const tr of batch) seen.add(tr.id);
+  return batch;
+}
+
 export async function stations() {
-  const [tabs, featured] = await Promise.all([
-    qqBrowse.squareTabsWithCovers().catch(() => []),
+  const [radioGroups, featured] = await Promise.all([
+    qqBrowse.officialRadioGroups().catch(() => []),
     qqBrowse.featuredPlaylists(2).catch(() => []),
   ]);
-  const used = new Set(tabs.map(t => t.imageUrl).filter(Boolean));
+
+  let guessStation = null;
+  const officialOthers = [];
+  const seenRadioId = new Set();
+  for (const group of radioGroups) {
+    for (const st of group.stations || []) {
+      if (st.radioId === 99) {
+        if (!guessStation) guessStation = st;
+        continue;
+      }
+      if (seenRadioId.has(st.radioId)) continue;
+      seenRadioId.add(st.radioId);
+      const desc = group.title
+        ? (st.listenText ? `${group.title} · ${st.listenText}` : group.title)
+        : (st.description || translate('Endless curated tracks for this style'));
+      officialOthers.push({
+        id: st.id,
+        name: st.name,
+        description: desc,
+        imageUrl: st.imageUrl || '',
+      });
+    }
+  }
+
+  if (officialOthers.length || guessStation) {
+    const fallbackCover = guessStation?.imageUrl
+      || featured[0]?.imageUrl
+      || officialOthers[0]?.imageUrl
+      || '';
+    const list = [{
+      id: 'personal-fm',
+      name: translate('Guess You Like'),
+      description: translate('Endless music picked for your taste'),
+      imageUrl: guessStation?.imageUrl || fallbackCover,
+    }];
+    for (const st of officialOthers) {
+      list.push({
+        ...st,
+        imageUrl: st.imageUrl || fallbackCover,
+      });
+    }
+    return list;
+  }
+
+  // Fallback to curated music genre tabs if GetRadiolist is unreachable, skipping non-radio playlist tabs.
+  const tabs = await qqBrowse.squareTabsWithCovers().catch(() => []);
+  const musicTabs = tabs.filter(tab => ![3317, 3903, 9527].includes(tab.id));
+  const chosenTabs = musicTabs.length ? musicTabs : tabs;
+  const used = new Set(chosenTabs.map(t => t.imageUrl).filter(Boolean));
   const fmCover = featured.map(p => p.imageUrl).find(u => u && !used.has(u))
     || featured[0]?.imageUrl
-    || tabs[0]?.imageUrl
+    || chosenTabs[0]?.imageUrl
     || '';
   const list = [{
     id: 'personal-fm',
-    name: translate('Personal FM'),
+    name: translate('Guess You Like'),
     description: translate('Endless music picked for your taste'),
     imageUrl: fmCover,
   }];
-  for (const tab of tabs.slice(0, 3)) {
+  for (const tab of chosenTabs) {
     list.push({
       id: `cat:${tab.id}:${tab.ai ? 1 : 0}`,
       name: tab.name,
@@ -860,6 +966,36 @@ export async function stationNext({ id }) {
     if (!Array.isArray(data.tracks)) throw new Error('QQ Music: malformed radio response');
     return data.tracks.map(trackOf).filter(track => track.id);
   }
+  if (key.startsWith('radio:')) {
+    const rid = Number(key.slice(6));
+    if (!Number.isSafeInteger(rid) || rid <= 0 || rid === 101) fail('unavailable', 'Unknown station');
+    if (rid === 99) return stationNext({ id: 'personal-fm' });
+    let tracks = [];
+    try {
+      const data = await rpc('music.radioProxy.MbTrackRadioSvr', 'get_radio_track', { id: rid, firstplay: 1, num: 15 });
+      if (Array.isArray(data.tracks)) {
+        tracks = data.tracks.map(trackOf).filter(track => track.id && !track.unavailable);
+      }
+    } catch { /* Fall back to public CGI radio list below. */ }
+    if (tracks.length < 5) {
+      try {
+        const body = await cgi('/v8/fcg-bin/fcg_v8_radiosonglist.fcg', { labelid: String(rid) });
+        const rawList = Array.isArray(body?.data) ? body.data : [];
+        const cgiTracks = rawList.map(trackOf).filter(track => track.id && !track.unavailable);
+        if (cgiTracks.length) {
+          const seenIds = new Set(tracks.map(tr => tr.id));
+          for (const tr of cgiTracks) {
+            if (!seenIds.has(tr.id)) {
+              seenIds.add(tr.id);
+              tracks.push(tr);
+            }
+          }
+        }
+      } catch { /* Keep whatever MbTrackRadioSvr returned. */ }
+    }
+    if (!tracks.length) fail('unavailable', 'Station tracks are unavailable');
+    return pickStationBatch(key, tracks);
+  }
   if (key.startsWith('cat:')) {
     const [, rawId, rawAi] = key.split(':');
     const catId = Number(rawId);
@@ -867,27 +1003,7 @@ export async function stationNext({ id }) {
     if (!Number.isSafeInteger(catId) || catId <= 0) fail('unavailable', 'Unknown station');
     const all = (await qqBrowse.categoryPlayTracks(catId, ai)).filter(t => !t.unavailable);
     if (!all.length) fail('unavailable', 'Station tracks are unavailable');
-    let seen = stationSeen.get(key);
-    if (!seen) {
-      seen = new Set();
-      stationSeen.set(key, seen);
-    }
-    let pool = all.filter(t => !seen.has(t.id));
-    if (pool.length < 5) {
-      seen.clear();
-      pool = all;
-    }
-    // Fisher-Yates shuffle a shallow copy for fresh endless playback.
-    const shuffled = [...pool];
-    for (let i = shuffled.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      const tmp = shuffled[i];
-      shuffled[i] = shuffled[j];
-      shuffled[j] = tmp;
-    }
-    const batch = shuffled.slice(0, 15);
-    for (const tr of batch) seen.add(tr.id);
-    return batch;
+    return pickStationBatch(key, all);
   }
   fail('unavailable', 'Unknown station');
 }
@@ -976,15 +1092,45 @@ export function clearMediaCaches() {
   stationSeen.clear();
   searchPages.clear();
   qrcMemo.clear();
+  trackSnapshotCache.clear();
   hiresFailures = 0;
   hiresCooldownUntil = 0;
 }
 
 export function signOut() {
   host.storage.remove(qqAuthStorageKey);
+  try { host.storage.remove(qqRecentStorageKey); } catch { /* ignore */ }
   lastAccountProfile = null;
   clearMediaCaches();
 }
+
+function readLocalRecent(owner) {
+  if (!owner) return [];
+  try {
+    const saved = host.storage.get(qqRecentStorageKey);
+    if (saved && saved.owner === owner && Array.isArray(saved.tracks)) {
+      return saved.tracks.filter(tr => tr && tr.id);
+    }
+  } catch { /* ignore */ }
+  return [];
+}
+
+function recordLocalRecent(owner, track) {
+  if (!owner || !track?.id) return;
+  try {
+    const existing = readLocalRecent(owner).filter(tr => tr.id !== track.id);
+    const next = [track, ...existing].slice(0, RECENT_TRACK_LIMIT);
+    host.storage.set(qqRecentStorageKey, { owner, tracks: next });
+  } catch { /* ignore */ }
+}
+
+const hostStorageProxy = {
+  get: key => (typeof host !== 'undefined' && typeof host?.storage?.get === 'function' ? host.storage.get(key) : undefined),
+  set: (key, value) => (typeof host !== 'undefined' && typeof host?.storage?.set === 'function' ? host.storage.set(key, value) : undefined),
+  remove: key => (typeof host !== 'undefined' && typeof host?.storage?.remove === 'function' ? host.storage.remove(key) : undefined),
+};
+
+const hostLanguage = () => (typeof host !== 'undefined' && typeof host?.language === 'function' ? host.language() : 'en');
 
 const qqBrowse = createBrowse({
   rpc,
@@ -993,29 +1139,20 @@ const qqBrowse = createBrowse({
   cgi,
   trackOf,
   albumOf,
+  artistOf,
   searchTracks: async query => (await search({ query, kind: 'tracks', offset: 0 })).tracks || [],
   getOwnedPlaylists: async () => (await qqLibrary.ownedPlaylists()).filter(p => p.mine),
+  getSavedPlaylists: async () => qqLibrary.savedPlaylists(),
+  getRecentTracks: async () => recent(),
   qqReadSession,
   activeSession: activeStoredSession,
   refreshSession: refreshStoredSession,
   knownTrack,
+  storage: hostStorageProxy,
   enableHotComments: true,
   t: translate,
+  language: hostLanguage,
 });
-
-function shelfSubtitle(tracks) {
-  const artists = [];
-  const seen = new Set();
-  for (const tr of tracks) {
-    const name = tr.artists?.[0]?.name;
-    if (name && !seen.has(name)) {
-      seen.add(name);
-      artists.push(name);
-      if (artists.length >= 2) break;
-    }
-  }
-  return artists.join(' / ');
-}
 
 export async function home() {
   const session = await activeStoredSession();
@@ -1028,8 +1165,9 @@ export async function home() {
     return page;
   }
 
+  const lang = hostLanguage();
   const comm = { ct: 20, cv: 13020008, qq: session.musicid, authst: session.musickey, tmeLoginType: session.loginType };
-  const [dailyRes, recCardsRes, songShelvesRes] = await Promise.all([
+  const [dailyRaw, recCardsRes, songShelvesRes] = await Promise.all([
     qqBrowse.dailySongs().catch(err => {
       console.warn(`QQ Music daily songs: ${err.message}`);
       return [];
@@ -1049,9 +1187,11 @@ export async function home() {
     }),
   ]);
 
+  const dailyRes = prioritizeDailyPicks(dailyRaw);
+
   // Exclude "每日30首" (subtype 510) from Recommended Playlists when the Daily Picks hero card is shown,
   // preventing the exact same 30 songs from appearing twice at the top of Home.
-  const recPlaylistsRes = recommendedPlaylists(recCardsRes, { excludeDaily: dailyRes.length > 0 }).slice(0, 10);
+  const recPlaylistsRes = recommendedPlaylists(recCardsRes, { excludeDaily: dailyRes.length > 0, lang }).slice(0, 10);
 
   const sections = [];
   if (dailyRes.length) {
@@ -1062,26 +1202,29 @@ export async function home() {
       tracks: dailyRes,
     });
   }
+  const pushRecommendedPlaylists = () => {
+    if (recPlaylistsRes.length) {
+      sections.push({
+        title: translate('Recommended for You'),
+        playlists: recPlaylistsRes,
+        morePage: 'square',
+      });
+    }
+  };
+  // When Daily Picks is empty, place Recommended for You first so song shelves stay at s >= 1
+  // (MyGo Music renders Home sections[0] with tracks as the Daily Picks hero card instead of track rows).
+  if (!dailyRes.length) pushRecommendedPlaylists();
+  // Render top 3 personalized song shelves as native track-row sections (6 tracks each + See All).
   if (songShelvesRes.length) {
-    const shelfPlaylists = songShelvesRes.slice(0, 5).map(shelf => {
-      const cover = shelf.tracks.find(tr => tr.album?.imageUrl)?.album?.imageUrl || recPlaylistsRes[0]?.imageUrl || '';
-      return {
-        id: `shelf:${shelf.key}`,
-        name: shelf.title,
-        imageUrl: cover,
-        owner: shelfSubtitle(shelf.tracks),
-        trackCount: shelf.tracks.length,
-      };
-    });
-    sections.push({ title: translate('Recommended Songs'), playlists: shelfPlaylists });
+    for (const shelf of songShelvesRes.slice(0, 3)) {
+      sections.push({
+        title: shelf.title,
+        tracks: shelf.tracks.slice(0, 6),
+        morePage: `shelf:${shelf.key}`,
+      });
+    }
   }
-  if (recPlaylistsRes.length) {
-    sections.push({
-      title: translate('Recommended for You'),
-      playlists: recPlaylistsRes,
-      morePage: 'square',
-    });
-  }
+  if (dailyRes.length) pushRecommendedPlaylists();
   if (!sections.length) {
     const fallback = await qqBrowse.featuredPlaylists(30).catch(() => []);
     sections.push({
@@ -1108,25 +1251,83 @@ function randomDigits(len = 18) {
 
 const playHistoryGuid = randomDigits(18);
 
+export async function recent() {
+  const session = await activeStoredSession();
+  if (!session) return [];
+  const owner = session.musicid;
+  const localTracks = readLocalRecent(owner);
+  let cloudTracks = [];
+  const fetchCloud = s => rpcRaw(
+    'music.musicasset.PlayRecentlyRead',
+    'GetPlayRecentlyInfo',
+    { requestCnt: RECENT_TRACK_LIMIT, type: 2, updateTime: 0, lastTime: 0 },
+    { format: 'json', ct: 20, cv: 2276, platform: 'wk_v17', uin: s.musicid, guid: playHistoryGuid },
+    { 'User-Agent': MOBILE_UA, Cookie: `uin=o${s.musicid}; qm_keyst=${s.musickey}; qqmusic_key=${s.musickey}` },
+  );
+  try {
+    let data;
+    try {
+      data = await fetchCloud(session);
+    } catch (error) {
+      if (isCredentialRejection(error) && canRefreshWechat(session)) {
+        const refreshed = await refreshStoredSession(session).catch(() => null);
+        if (refreshed) data = await fetchCloud(refreshed);
+        else throw error;
+      } else {
+        throw error;
+      }
+    }
+    const rawList = Array.isArray(data?.songList)
+      ? data.songList
+      : (Array.isArray(data?.data?.songList) ? data.data.songList : []);
+    cloudTracks = rawList
+      .map(entry => {
+        if (entry && typeof entry === 'object') {
+          if (entry.track && typeof entry.track === 'object') return trackOf(entry.track);
+          if (entry.songInfo && typeof entry.songInfo === 'object') return trackOf(entry.songInfo);
+          if (entry.song && typeof entry.song === 'object') return trackOf(entry.song);
+        }
+        return trackOf(entry);
+      })
+      .filter(tr => tr.id);
+  } catch {
+    // Cloud PlayRecentlyRead may be restricted on some accounts; fall back smoothly to local history.
+  }
+
+  const merged = [];
+  const seen = new Set();
+  for (const tr of [...cloudTracks, ...localTracks]) {
+    if (tr?.id && !seen.has(tr.id)) {
+      seen.add(tr.id);
+      merged.push(tr);
+      if (merged.length >= RECENT_TRACK_LIMIT) break;
+    }
+  }
+  return merged;
+}
+
 export async function played({ id }) {
   let session = await activeStoredSession();
   if (!session || !id) return;
+  let snapshot = trackSnapshotCache.get(id) || null;
   let songId = knownTrack(id)?.songId;
   if (!songId) {
     let detail;
     try {
       detail = await rpc('music.pf_song_detail_svr', 'get_song_detail_yqq', { song_type: 0, song_mid: id, song_id: '0' });
     } catch {
+      if (snapshot) recordLocalRecent(session.musicid, snapshot);
       return;
     }
     const t = detail.track_info;
     if (!t || (t.mid || t.songmid) !== id) return;
-    rememberTrackRaw(t);
+    snapshot = trackOf(t);
     songId = Number(t.id ?? t.songid ?? t.songId);
     const latest = qqReadSession();
     if (!latest || latest.musicid !== session.musicid) return;
     session = latest;
   }
+  if (snapshot) recordLocalRecent(session.musicid, snapshot);
   if (!Number.isSafeInteger(songId) || songId <= 0) return;
   const ts = Math.floor(Date.now() / 1000);
   const sendReport = async (module, method, param) => {
@@ -1203,7 +1404,7 @@ export function createLibrary({
       id: String(p.tid || p.dissid || p.id || ''),
       name: p.dirName || p.title || p.dissname || p.name || '',
       imageUrl: upgradeCover(p.bigpicUrl || p.picUrl || p.picurl || p.coverUrl || p.logo || p.albumPicUrl || ''),
-      description: p.desc || '',
+      description: cleanDescription(p.desc || ''),
       ...(owner ? { owner } : {}),
       trackCount: Number(p.total_song_num ?? p.songNum ?? p.songnum ?? p.song_cnt ?? 0) || 0,
       mine,
@@ -1367,6 +1568,26 @@ export function createLibrary({
     const s = await account(true);
     if (!s) return [];
     return mapOwnedPlaylists(await owned(s));
+  }
+  async function savedPlaylists() {
+    const s = await account(true);
+    if (!s) return [];
+    const euin = await encrypted(s);
+    const saved = [];
+    const seen = new Set();
+    for (let offset = 0; offset < 10000;) {
+      const page = await call(s, 'music.musicasset.PlaylistFavRead', 'CgiGetPlaylistFavInfo', { uin: euin, offset, size: 100 });
+      const items = array(page.v_list, 'favorite playlists');
+      let fresh = 0;
+      for (const item of items) {
+        const p = asPlaylist(item);
+        if (p.id && !seen.has(p.id)) { seen.add(p.id); saved.push({ ...p, saved: true }); fresh++; }
+      }
+      if (!hasMore(page)) return saved;
+      if (!items.length || !fresh) throw new Error('QQ Music favorite playlists incomplete');
+      offset += items.length;
+    }
+    throw new Error('QQ Music favorite playlists incomplete');
   }
   async function playlists() {
     const s = await account(true);
@@ -1580,6 +1801,7 @@ export function createLibrary({
   }
   return {
     ownedPlaylists,
+    savedPlaylists,
     playlists,
     playlist,
     savePlaylist,

@@ -2,7 +2,7 @@
 // for QQ Music, adapted from Lilt's internal/qqmusic package.
 import { decodeEntities } from './qrc.js';
 
-export function upgradeCover(raw, size = 500) {
+export function upgradeCover(raw, size = 800) {
   if (typeof raw !== 'string') return '';
   const trimmed = raw.trim();
   if (!trimmed) return '';
@@ -11,10 +11,75 @@ export function upgradeCover(raw, size = 500) {
     out = 'https://' + out.slice(7);
   }
   const target = `R${size}x${size}M000`;
-  out = out.replace(/(T0(?:01|02|62))R(?:90x90|120x120|150x150|180x180|300x300)M000/g, `$1${target}`);
+  out = out.replace(/(T0(?:01|02|62))R(?:90x90|120x120|150x150|180x180|300x300|500x500)M000/g, `$1${target}`);
+  // Chart covers (T003) only exist up to 500x500 on y.gtimg.cn (R800x800 returns 404).
+  out = out.replace(/(T003)R(?:90x90|120x120|150x150|180x180|300x300)M000/g, '$1R500x500M000');
   if (out.includes('/300?')) out = out.replace('/300?', '/600?');
   else if (out.endsWith('/300')) out = out.slice(0, -4) + '/600';
   return out;
+}
+
+// Strip <br> / HTML tags and decode HTML entities in QQ Music playlist & chart descriptions.
+export function cleanDescription(raw) {
+  if (typeof raw !== 'string') return '';
+  return decodeEntities(raw)
+    .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/<\/?[a-z][a-z0-9]*(?:\s[^>]*)?\/?>/gi, '')
+    .replace(/\r?\n+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function formatCount(value, lang = 'en') {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  const zh = String(lang || '').toLowerCase().startsWith('zh');
+  if (zh) {
+    if (n >= 100000000) return `${(n / 100000000).toFixed(1).replace(/\.0$/, '')}亿`;
+    if (n >= 10000) return `${(n / 10000).toFixed(1).replace(/\.0$/, '')}万`;
+    return String(Math.round(n));
+  }
+  if (n >= 1000000) return `${(n / 1000000).toFixed(1).replace(/\.0$/, '')}M`;
+  if (n >= 1000) return `${(n / 1000).toFixed(1).replace(/\.0$/, '')}K`;
+  return String(Math.round(n));
+}
+
+export function formatPlayCount(value, lang = 'en') {
+  const short = formatCount(value, lang);
+  if (!short) return '';
+  return String(lang || '').toLowerCase().startsWith('zh') ? `${short}次播放` : `${short} plays`;
+}
+
+// Gently keep up to 3 playable tracks with cover art at the top of Daily Picks so
+// MyGo Music's vinyl hero card (dominant color, center label, 3-sleeve stack & 3 quick picks)
+// never degrades on grayed-out or coverless entries, while pushing unavailable songs to the end.
+export function prioritizeDailyPicks(tracks) {
+  if (!Array.isArray(tracks) || tracks.length <= 1) return Array.isArray(tracks) ? [...tracks] : [];
+  const playable = [];
+  const unavailable = [];
+  for (const tr of tracks) {
+    if (tr?.unavailable) unavailable.push(tr);
+    else playable.push(tr);
+  }
+  const head = [];
+  const rest = [];
+  for (const tr of playable) {
+    if (head.length < 3 && tr?.album?.imageUrl) head.push(tr);
+    else rest.push(tr);
+  }
+  return [...head, ...rest, ...unavailable];
+}
+
+// Choose distinct album covers across adjacent recommended song shelves when possible.
+export function dedupeShelfCovers(shelves, fallbackCover = '') {
+  const used = new Set();
+  return (Array.isArray(shelves) ? shelves : []).map(shelf => {
+    const tracks = Array.isArray(shelf?.tracks) ? shelf.tracks : [];
+    const distinct = tracks.find(tr => tr?.album?.imageUrl && !used.has(tr.album.imageUrl))?.album?.imageUrl;
+    const cover = distinct || tracks.find(tr => tr?.album?.imageUrl)?.album?.imageUrl || fallbackCover || '';
+    if (cover) used.add(cover);
+    return cover;
+  });
 }
 
 export function hash33(text, hash = 5381) {
@@ -29,11 +94,40 @@ function randomDigits(len = 18) {
 }
 
 const sharedCommentGuid = randomDigits(18);
+const SHELF_STORAGE_KEY = 'qqmusic.shelves.v1';
+const SHELF_STORAGE_TTL_MS = 24 * 60 * 60 * 1000;
+const OFFICIAL_PLAYLIST_CAT_ID = 3317;
+
+const NEW_SONG_TYPES = [
+  { id: 5, name: 'Latest' },
+  { id: 1, name: 'Mainland' },
+  { id: 6, name: 'HK & Taiwan' },
+  { id: 2, name: 'Western' },
+  { id: 4, name: 'Korea' },
+  { id: 3, name: 'Japan' },
+];
+
+const NEW_ALBUM_AREAS = [
+  { id: 1, name: 'Mainland' },
+  { id: 2, name: 'HK & Taiwan' },
+  { id: 3, name: 'Western' },
+  { id: 4, name: 'Korea' },
+  { id: 5, name: 'Japan' },
+];
+
+const SINGER_AREAS = [
+  { id: -100, name: 'All' },
+  { id: 200, name: 'Mainland' },
+  { id: 2, name: 'HK & Taiwan' },
+  { id: 5, name: 'Western' },
+  { id: 4, name: 'Japan' },
+  { id: 3, name: 'Korea' },
+];
 
 // Feed cards with subtype 510 are the Daily 30 playlist; subtype 0 are ordinary recommended playlists.
 // When the Home page already renders the Daily Picks hero card (dirid 202), pass excludeDaily: true
 // so "每日30首" is not duplicated right underneath it (matching Lilt's internal/qqmusic/recommend.go).
-export function recommendedPlaylists(cards, { excludeDaily = false } = {}) {
+export function recommendedPlaylists(cards, { excludeDaily = false, lang = '' } = {}) {
   const seen = new Set();
   return (Array.isArray(cards) ? cards : [])
     .filter(card => {
@@ -50,7 +144,17 @@ export function recommendedPlaylists(cards, { excludeDaily = false } = {}) {
       return true;
     })
     .sort((a, b) => (b.subtype === 510) - (a.subtype === 510))
-    .map(card => ({ id: String(card.id), name: card.title || '', imageUrl: upgradeCover(card.cover || '') }));
+    .map(card => {
+      const textSub = cleanDescription(card.rcmdcontent || card.sub_title || card.subtitle || card.creator?.nick || card.creator?.name || '');
+      const plays = Number(card.cnt) > 0 ? formatPlayCount(Number(card.cnt), lang) : '';
+      const owner = textSub || plays;
+      return {
+        id: String(card.id),
+        name: card.title || '',
+        imageUrl: upgradeCover(card.cover || ''),
+        ...(owner ? { owner } : {}),
+      };
+    });
 }
 
 // Strip noisy corner brackets QQ wraps around seed titles (matching Lilt's shelfCornerQuotes).
@@ -65,14 +169,19 @@ export function createBrowse({
   cgi,
   trackOf,
   albumOf,
+  artistOf,
   searchTracks,
   getOwnedPlaylists,
+  getSavedPlaylists,
+  getRecentTracks,
   qqReadSession = () => null,
   activeSession = null,
   refreshSession = null,
   knownTrack = () => null,
+  storage = null,
   enableHotComments = false,
   t = value => value,
+  language = () => (typeof host !== 'undefined' && typeof host?.language === 'function' ? host.language() : 'en'),
 }) {
   const cursors = new Map();
   const searchPages = new Map();
@@ -80,13 +189,25 @@ export function createBrowse({
   let shelfCacheEpoch = 0;
   const categoryCoverCache = new Map();
   const categoryTracksCache = new Map();
+  const newSongsCache = new Map();
+  const newAlbumsCache = new Map();
+  const singersCache = new Map();
   let squareTabsCache = { tabs: null, expiresAt: 0 };
   let hotSearchCache = { items: null, expiresAt: 0 };
+  let radioListCache = { groups: null, expiresAt: 0 };
   const pc = { ct: 24, cv: 0 };
   const SHELF_CACHE_LIMIT = 64;
   const CATEGORY_COVER_TTL_MS = 30 * 60 * 1000;
   const CATEGORY_TRACKS_TTL_MS = 15 * 60 * 1000;
   const HOT_SEARCH_TTL_MS = 5 * 60 * 1000;
+  const NEW_SONGS_TTL_MS = 10 * 60 * 1000;
+  const NEW_ALBUMS_TTL_MS = 15 * 60 * 1000;
+  const SINGERS_TTL_MS = 30 * 60 * 1000;
+  const RADIO_LIST_TTL_MS = 30 * 60 * 1000;
+
+  const currentLang = () => {
+    try { return String(typeof language === 'function' ? language() : 'en') || 'en'; } catch { return 'en'; }
+  };
 
   function clearCaches() {
     cursors.clear();
@@ -95,8 +216,13 @@ export function createBrowse({
     shelfCacheEpoch++;
     categoryCoverCache.clear();
     categoryTracksCache.clear();
+    newSongsCache.clear();
+    newAlbumsCache.clear();
+    singersCache.clear();
     squareTabsCache = { tabs: null, expiresAt: 0 };
     hotSearchCache = { items: null, expiresAt: 0 };
+    radioListCache = { groups: null, expiresAt: 0 };
+    try { storage?.remove?.(SHELF_STORAGE_KEY); } catch { /* ignore */ }
   }
 
   const idOf = value => (value == null ? '' : String(value));
@@ -108,6 +234,30 @@ export function createBrowse({
     return value;
   };
   const tracksOf = items => items.map(trackOf).filter(track => track.id);
+  const mapAlbum = raw => {
+    if (typeof albumOf === 'function') return albumOf(raw);
+    const obj = raw && typeof raw === 'object' ? raw : {};
+    const mid = idOf(obj.mid || obj.albummid || obj.album_mid || obj.albumMid || obj.albumMID);
+    const picMid = idOf(obj.pmid || obj.photo?.pic_mid) || mid;
+    return {
+      id: mid,
+      name: obj.name || obj.title || obj.albumname || '',
+      imageUrl: picMid ? upgradeCover(`https://y.gtimg.cn/music/photo_new/T002R800x800M000${picMid}.jpg?max_age=2592000`) : '',
+      artists: [],
+      released: typeof obj.release_time === 'string' ? obj.release_time : (obj.publishDate || ''),
+    };
+  };
+  const mapArtist = raw => {
+    if (typeof artistOf === 'function') return artistOf(raw);
+    const obj = raw && typeof raw === 'object' ? raw : {};
+    const mid = idOf(obj.mid || obj.singermid || obj.singer_mid || obj.singerMid);
+    const pic = obj.singer_pic || obj.singerPic || obj.pic || '';
+    return {
+      id: mid,
+      name: obj.name || obj.singer_name || obj.singername || obj.singerName || '',
+      imageUrl: pic ? upgradeCover(pic) : (mid ? `https://y.gtimg.cn/music/photo_new/T001R800x800M000${mid}.jpg?max_age=2592000` : ''),
+    };
+  };
   const unavailable = message => {
     const error = new Error(message);
     error.code = 'unavailable';
@@ -124,13 +274,15 @@ export function createBrowse({
     const cover = basic.cover && typeof basic.cover === 'object'
       ? (basic.cover.default_url || basic.cover.big_url || basic.cover.medium_url || basic.cover.small_url || '')
       : (basic.cover_url || basic.imgurl || basic.picurl || basic.logo || '');
+    const creator = basic.creator?.nick || basic.creator?.nickname || basic.creator?.name || '';
+    const plays = formatPlayCount(basic.play_cnt ?? basic.listen_num ?? basic.listennum, currentLang());
     return {
       id: idOf(basic.tid ?? basic.dissid ?? basic.id),
       name: basic.title || basic.dissname || basic.name || '',
-      description: basic.desc || basic.description || '',
+      description: cleanDescription(basic.desc || basic.description || ''),
       trackCount: Number(basic.song_cnt ?? basic.song_num ?? basic.songnum) || 0,
       imageUrl: upgradeCover(cover),
-      owner: basic.creator?.nick || basic.creator?.nickname || basic.creator?.name || '',
+      owner: creator || plays,
     };
   }
 
@@ -171,18 +323,36 @@ export function createBrowse({
       .filter(item => /^[1-9]\d*$/.test(item.id));
   }
 
+  function formatChartCardOwner(item) {
+    const parts = [];
+    const tips = cleanDescription(item.updateTips || '');
+    if (tips) parts.push(tips);
+    const topSong = Array.isArray(item.song) && item.song[0]?.title ? cleanDescription(item.song[0].title) : '';
+    if (topSong) {
+      parts.push(`TOP1 ${topSong}`);
+    } else {
+      const listens = formatCount(item.listenNum, currentLang());
+      if (listens) parts.push(listens);
+    }
+    return parts.join(' · ');
+  }
+
   async function chartGroups() {
     const data = await rpc('musicToplist.ToplistInfoServer', 'GetAll', {}, pc);
     return list(data.group, 'chart groups').map(group => {
       const playlists = list(group.toplist, 'chart list')
         .filter(item => Number(item.recType) === 10005 && /^[1-9]\d*$/.test(idOf(item.topId)))
-        .map(item => ({
-          id: `chart:${item.topId}`,
-          name: item.title || '',
-          imageUrl: upgradeCover(item.headPicUrl || item.frontPicUrl || item.musichallPicUrl || ''),
-          description: item.intro || '',
-          trackCount: Number(item.totalNum) || 0,
-        }));
+        .map(item => {
+          const owner = formatChartCardOwner(item);
+          return {
+            id: `chart:${item.topId}`,
+            name: item.title || '',
+            imageUrl: upgradeCover(item.headPicUrl || item.frontPicUrl || item.musichallPicUrl || ''),
+            description: cleanDescription(item.intro || ''),
+            ...(owner ? { owner } : {}),
+            trackCount: Number(item.totalNum) || 0,
+          };
+        });
       return { title: group.groupName || '', playlists };
     }).filter(group => group.playlists.length > 0);
   }
@@ -316,7 +486,24 @@ export function createBrowse({
       shelves.push(entry);
       rememberShelf({ ...entry, owner });
     }
+    persistShelves(owner);
     return shelves;
+  }
+
+  function persistShelves(owner) {
+    if (!owner || typeof storage?.set !== 'function') return;
+    const owned = [];
+    for (const entry of shelfCache.values()) {
+      if (entry.owner === owner) owned.push({ key: entry.key, title: entry.title, tracks: entry.tracks });
+    }
+    if (!owned.length) return;
+    try {
+      storage.set(SHELF_STORAGE_KEY, {
+        owner,
+        savedAt: Date.now(),
+        items: owned.slice(-8),
+      });
+    } catch { /* Persistence is best-effort. */ }
   }
 
   function extractShelfSongIDs(shelf) {
@@ -425,6 +612,7 @@ export function createBrowse({
     }
     const tabsData = await rpcSquare('music.playlist.PlaylistSquare', 'GetSquareTab', {});
     const rawTabs = [];
+    let officialTab = null;
     if (Array.isArray(tabsData?.List)) {
       for (const tab of tabsData.List) {
         const id = Number(tab.TagID);
@@ -432,11 +620,20 @@ export function createBrowse({
         const isRec = id === -1 || Number(tab.TagType) === 1;
         if (!name || isRec || id <= 0) continue;
         const ai = Number(tab.TagType) === 5 || id === 9527;
+        if (id === OFFICIAL_PLAYLIST_CAT_ID) {
+          officialTab = { id, name, ai: false };
+          continue;
+        }
         rawTabs.push({ id, name, ai });
       }
     }
-    const covers = rawTabs.length ? await batchCategoryCovers(rawTabs).catch(() => new Map()) : new Map();
-    const tabs = rawTabs.map(tab => ({
+    // Always pin QQ Music's Official Playlists (ID 3317, with 12 official subcategories) first.
+    const orderedTabs = [
+      officialTab || { id: OFFICIAL_PLAYLIST_CAT_ID, name: t('Official Playlists'), ai: false },
+      ...rawTabs,
+    ];
+    const covers = orderedTabs.length ? await batchCategoryCovers(orderedTabs).catch(() => new Map()) : new Map();
+    const tabs = orderedTabs.map(tab => ({
       ...tab,
       imageUrl: covers.get(`${tab.ai ? 1 : 0}:${tab.id}`) || '',
     }));
@@ -534,7 +731,7 @@ export function createBrowse({
     const sections = [];
     const links = tabs.map(tab => ({
       title: tab.name,
-      subtitle: tab.ai ? t('AI Curated') : t('Category'),
+      subtitle: tab.id === OFFICIAL_PLAYLIST_CAT_ID ? t('Official curated') : (tab.ai ? t('AI Curated') : t('Category')),
       imageUrl: tab.imageUrl || fallbackCovers[0] || '',
       page: `square-cat:${tab.id}:${tab.ai ? 1 : 0}:${encodeURIComponent(tab.name)}`,
     }));
@@ -545,7 +742,7 @@ export function createBrowse({
       page: 'square-tags',
     });
     if (links.length) sections.push({ title: t('Categories'), links });
-    if (head.length) sections.push({ title: t('Official Picks'), playlists: head });
+    if (head.length) sections.push({ title: t('Editorial Picks'), playlists: head });
     if (feed.length) sections.push({ title: t('Featured Playlists'), playlists: feed });
     return { title: t('Playlist Square'), sections };
   }
@@ -689,18 +886,331 @@ export function createBrowse({
     };
   }
 
-  async function membershipLabel(s) {
-    if (!s?.musicid) return '';
+  function parseMembershipDate(raw) {
+    if (typeof raw === 'string') {
+      const m = /^(\d{4}-\d{2}-\d{2})/.exec(raw.trim());
+      if (m && Number(m[1].slice(0, 4)) > 1970) return m[1];
+      return '';
+    }
+    const sec = Number(raw);
+    if (!Number.isFinite(sec) || sec <= 0) return '';
+    const d = new Date((sec + 8 * 3600) * 1000);
+    const y = d.getUTCFullYear();
+    if (y < 1971 || y > 9999) return '';
+    return d.toISOString().slice(0, 10);
+  }
+
+  function laterDate(a, b) {
+    if (!a) return b || '';
+    if (!b) return a;
+    return b > a ? b : a;
+  }
+
+  async function membershipInfo(s) {
+    if (!s?.musicid) return { tier: '', label: '', expiry: '' };
     const data = await rpc('userInfo.VipQueryServer', 'SRFVipQuery_V2', { uin_list: [s.musicid] });
     const info = data?.infoMap?.[s.musicid];
-    if (!info || info.HugeVip == null) return '';
+    if (!info || info.HugeVip == null) return { tier: '', label: '', expiry: '' };
+    let tier = '';
+    let label = '';
     const huge = Number(info.HugeVip);
-    if (huge === 1) return t('Super VIP');
-    if (huge !== 0 || info.iVipFlag == null) return '';
-    const vip = Number(info.iVipFlag);
-    if (vip === 1) return t('Green Diamond');
-    if (vip === 0 && (Number(info.ieight) === 1 || Number(info.itwelve) === 1)) return t('Music Pack');
-    return '';
+    if (huge === 1) {
+      tier = 'super';
+      label = t('Super VIP');
+    } else if (huge === 0 && info.iVipFlag != null) {
+      const vip = Number(info.iVipFlag);
+      if (vip === 1) {
+        tier = 'green';
+        label = t('Green Diamond');
+      } else if (vip === 0 && (Number(info.ieight) === 1 || Number(info.itwelve) === 1)) {
+        tier = 'music_pack';
+        label = t('Music Pack');
+      }
+    }
+    if (!tier) return { tier: '', label: '', expiry: '' };
+    let expiry = '';
+    try {
+      const expData = await rpc('VipLogin.VipLoginInter', 'vip_login_base', {});
+      const id = expData?.identity || {};
+      if (tier === 'super') expiry = parseMembershipDate(id.HugeVipEnd);
+      else if (tier === 'green') expiry = parseMembershipDate(id.overdate);
+      else if (tier === 'music_pack') expiry = laterDate(parseMembershipDate(id.eightEnd), parseMembershipDate(id.twelveEnd));
+    } catch { /* Expiry lookup is optional. */ }
+    return { tier, label, expiry };
+  }
+
+  async function newSongs(type = 5) {
+    const code = Number(type);
+    const validType = NEW_SONG_TYPES.some(item => item.id === code) ? code : 5;
+    const now = Date.now();
+    const cached = newSongsCache.get(validType);
+    if (cached && cached.expiresAt > now) return cached.tracks;
+    const data = await rpc('newsong.NewSongServer', 'get_new_song_info', { type: validType }, pc);
+    const tracks = tracksOf(Array.isArray(data?.songlist) ? data.songlist : []);
+    if (tracks.length) {
+      newSongsCache.set(validType, { tracks, expiresAt: Date.now() + NEW_SONGS_TTL_MS });
+    }
+    return tracks;
+  }
+
+  async function newAlbums(area = 1, num = 30) {
+    const code = Number(area);
+    const validArea = NEW_ALBUM_AREAS.some(item => item.id === code) ? code : 1;
+    const key = `${validArea}:${num}`;
+    const now = Date.now();
+    const cached = newAlbumsCache.get(key);
+    if (cached && cached.expiresAt > now) return cached.albums;
+    const data = await rpc('newalbum.NewAlbumServer', 'get_new_album_info', { area: validArea, sin: 0, num }, pc);
+    const albums = (Array.isArray(data?.albums) ? data.albums : []).map(mapAlbum).filter(a => a.id);
+    if (albums.length) {
+      newAlbumsCache.set(key, { albums, expiresAt: Date.now() + NEW_ALBUMS_TTL_MS });
+    }
+    return albums;
+  }
+
+  async function singers(area = -100, limit = 40) {
+    const code = Number(area);
+    const validArea = SINGER_AREAS.some(item => item.id === code) ? code : -100;
+    const now = Date.now();
+    const cached = singersCache.get(validArea);
+    if (cached && cached.expiresAt > now) return cached.artists.slice(0, limit);
+    const data = await rpc('music.musichallSinger.SingerList', 'GetSingerListIndex', {
+      area: validArea, sex: -100, genre: -100, index: -100, sin: 0, cur_page: 1,
+    }, pc);
+    const artists = (Array.isArray(data?.singerlist) ? data.singerlist : []).map(mapArtist).filter(a => a.id);
+    if (artists.length) {
+      singersCache.set(validArea, { artists, expiresAt: Date.now() + SINGERS_TTL_MS });
+    }
+    return artists.slice(0, limit);
+  }
+
+  async function officialRadioGroups() {
+    const now = Date.now();
+    if (radioListCache.groups && radioListCache.expiresAt > now) {
+      return radioListCache.groups;
+    }
+    const data = await rpc('pf.radiosvr', 'GetRadiolist', { ct: '24' }, pc);
+    const rawGroups = Array.isArray(data?.radio_list) ? data.radio_list : [];
+    const groups = [];
+    for (const g of rawGroups) {
+      const groupTitle = String(g?.title || g?.name || '').trim();
+      const rawList = Array.isArray(g?.list) ? g.list : [];
+      const stations = [];
+      for (const item of rawList) {
+        const rid = Number(item?.id);
+        const title = String(item?.title || '').trim();
+        // Skip broken/unsupported station ID 101 ("随心听" returns code 700000 on get_radio_track).
+        if (!Number.isSafeInteger(rid) || rid <= 0 || rid === 101 || !title) continue;
+        const lang = currentLang();
+        const listens = formatCount(item.listenNum, lang);
+        const listenText = listens
+          ? (/^zh/i.test(lang) ? `${listens}${t('listening')}` : `${listens} ${t('listening')}`)
+          : '';
+        stations.push({
+          radioId: rid,
+          id: rid === 99 ? 'personal-fm' : `radio:${rid}`,
+          name: rid === 99 ? t('Guess You Like') : title,
+          listenText,
+          description: rid === 99
+            ? t('Endless music picked for your taste')
+            : (listenText || t('Endless curated tracks for this style')),
+          imageUrl: upgradeCover(item.pic_url || ''),
+        });
+      }
+      if (stations.length) {
+        groups.push({ title: groupTitle || t('Official Radios'), stations });
+      }
+    }
+    if (groups.length) {
+      radioListCache = { groups, expiresAt: Date.now() + RADIO_LIST_TTL_MS };
+    }
+    return groups;
+  }
+
+  function pickDistinctCover(pool, used) {
+    for (const url of pool) {
+      if (url && !used.has(url)) {
+        used.add(url);
+        return url;
+      }
+    }
+    return pool.find(Boolean) || '';
+  }
+
+  async function newSongsPage(rawType = '5') {
+    const code = Number(rawType);
+    const active = NEW_SONG_TYPES.find(item => item.id === code) || NEW_SONG_TYPES[0];
+    const tracks = await newSongs(active.id);
+    const used = new Set();
+    const fallbackPool = tracks.map(tr => tr.album?.imageUrl).filter(Boolean);
+    const links = NEW_SONG_TYPES.map(region => {
+      const regionCached = newSongsCache.get(region.id)?.tracks || [];
+      const coverPool = [...regionCached.map(tr => tr.album?.imageUrl), ...fallbackPool];
+      return {
+        title: t(region.name),
+        subtitle: region.id === active.id ? t('Currently viewing') : t('New Songs'),
+        imageUrl: pickDistinctCover(coverPool, used),
+        page: `new-songs:${region.id}`,
+      };
+    });
+    return {
+      title: active.id === 5 ? t('New Songs') : `${t('New Songs')} · ${t(active.name)}`,
+      subtitle: t('Music Hall'),
+      sections: [
+        { title: t('Regions'), links },
+        { title: t(active.name), tracks, empty: t('No matching tracks found') },
+      ],
+    };
+  }
+
+  async function newAlbumsPage(rawArea = '1') {
+    const code = Number(rawArea);
+    const active = NEW_ALBUM_AREAS.find(item => item.id === code) || NEW_ALBUM_AREAS[0];
+    const albums = await newAlbums(active.id, 30);
+    const used = new Set();
+    const fallbackPool = albums.map(a => a.imageUrl).filter(Boolean);
+    const links = NEW_ALBUM_AREAS.map(region => {
+      const regionCached = newAlbumsCache.get(`${region.id}:30`)?.albums || newAlbumsCache.get(`${region.id}:10`)?.albums || [];
+      const coverPool = [...regionCached.map(a => a.imageUrl), ...fallbackPool];
+      return {
+        title: t(region.name),
+        subtitle: region.id === active.id ? t('Currently viewing') : t('New Albums'),
+        imageUrl: pickDistinctCover(coverPool, used),
+        page: `new-albums:${region.id}`,
+      };
+    });
+    return {
+      title: active.id === 1 ? t('New Albums') : `${t('New Albums')} · ${t(active.name)}`,
+      subtitle: t('Music Hall'),
+      sections: [
+        { title: t('Regions'), links },
+        { title: t(active.name), albums, empty: t('No albums available') },
+      ],
+    };
+  }
+
+  async function singersPage(rawArea = '-100') {
+    const code = Number(rawArea);
+    const active = SINGER_AREAS.find(item => item.id === code) || SINGER_AREAS[0];
+    const artists = await singers(active.id, 60);
+    const used = new Set();
+    const fallbackPool = artists.map(a => a.imageUrl).filter(Boolean);
+    const links = SINGER_AREAS.map(region => {
+      const regionCached = singersCache.get(region.id)?.artists || [];
+      const coverPool = [...regionCached.map(a => a.imageUrl), ...fallbackPool];
+      return {
+        title: t(region.name),
+        subtitle: region.id === active.id ? t('Currently viewing') : t('Singers'),
+        imageUrl: pickDistinctCover(coverPool, used),
+        page: `singers:${region.id}`,
+      };
+    });
+    return {
+      title: active.id === -100 ? t('Singers') : `${t('Singers')} · ${t(active.name)}`,
+      subtitle: t('Music Hall'),
+      sections: [
+        { title: t('Regions'), links },
+        { title: t('Popular Singers'), artists, empty: t('No singers found') },
+      ],
+    };
+  }
+
+  async function radiosBrowsePage() {
+    const groups = await officialRadioGroups();
+    return {
+      title: t('Official Radios'),
+      subtitle: t('Music Hall'),
+      sections: groups.length
+        ? groups.map(g => ({
+            title: g.title,
+            stations: g.stations.map(({ id, name, description, imageUrl }) => ({ id, name, description, imageUrl })),
+          }))
+        : [{ stations: [], empty: t('No stations available') }],
+    };
+  }
+
+  async function musicHallPage() {
+    const [songs, albums, artists, featured, groups, hot] = await Promise.all([
+      newSongs(5).catch(() => []),
+      newAlbums(1, 10).catch(() => []),
+      singers(-100, 12).catch(() => []),
+      featuredPlaylists(6).catch(() => []),
+      chartGroups().catch(() => []),
+      hotSearches().catch(() => []),
+    ]);
+
+    const chartList = groups.flatMap(g => g.playlists);
+    const peakCharts = groups[0]?.playlists?.slice(0, 6) || chartList.slice(0, 6);
+
+    const used = new Set();
+    const channelLinks = [
+      {
+        title: t('Playlist Square'),
+        subtitle: t('Official & curated playlists'),
+        imageUrl: pickDistinctCover(featured.map(p => p.imageUrl), used),
+        page: 'square',
+      },
+      {
+        title: t('Charts'),
+        subtitle: t('Top song rankings'),
+        imageUrl: pickDistinctCover(chartList.map(c => c.imageUrl), used),
+        page: 'charts',
+      },
+      {
+        title: t('Singers'),
+        subtitle: t('Browse artists by region'),
+        imageUrl: pickDistinctCover(artists.map(a => a.imageUrl), used),
+        page: 'singers',
+      },
+      {
+        title: t('New Songs'),
+        subtitle: t('Latest single releases'),
+        imageUrl: pickDistinctCover(songs.map(tr => tr.album?.imageUrl), used),
+        page: 'new-songs',
+      },
+      {
+        title: t('New Albums'),
+        subtitle: t('Fresh album releases'),
+        imageUrl: pickDistinctCover(albums.map(a => a.imageUrl), used),
+        page: 'new-albums',
+      },
+      {
+        title: t('Hot Searches'),
+        subtitle: t('Trending searches on QQ Music'),
+        imageUrl: pickDistinctCover([...hot.map(h => h.imageUrl), ...chartList.map(c => c.imageUrl)], used),
+        page: 'hot-search',
+      },
+    ];
+
+    const sections = [{ title: t('Explore Channels'), links: channelLinks }];
+    if (songs.length) {
+      sections.push({ title: t('New Songs'), tracks: songs.slice(0, 6), morePage: 'new-songs' });
+    }
+    if (albums.length) {
+      sections.push({ title: t('New Albums'), albums: albums.slice(0, 10), morePage: 'new-albums' });
+    }
+    if (artists.length) {
+      sections.push({ title: t('Popular Singers'), artists: artists.slice(0, 12), morePage: 'singers' });
+    }
+    if (peakCharts.length) {
+      sections.push({ title: t('Peak Charts'), playlists: peakCharts, morePage: 'charts' });
+    }
+    return {
+      title: t('Music Hall'),
+      subtitle: t('QQ Music'),
+      sections,
+    };
+  }
+
+  async function recentBrowsePage() {
+    const s = qqReadSession();
+    if (!s) needSignIn();
+    const tracks = typeof getRecentTracks === 'function' ? await getRecentTracks().catch(() => []) : [];
+    return {
+      title: t('Recently Played'),
+      subtitle: t('Listening history'),
+      sections: [{ tracks, empty: t('No recently played tracks yet') }],
+    };
   }
 
   async function purchasedPageData(kind, listKey, limit = 100, offset = 0) {
@@ -780,60 +1290,77 @@ export function createBrowse({
   async function myPage(profile) {
     const s = qqReadSession();
     if (!s) needSignIn();
-    const [tier, ownedLists, albumsRes, featuredRes, chartsRes, hotRes] = await Promise.all([
-      membershipLabel(s).catch(() => ''),
+    const [vipInfo, ownedLists, savedLists, recentTracks, albumsRes, featuredRes, hotRes] = await Promise.all([
+      membershipInfo(s).catch(() => ({ tier: '', label: '', expiry: '' })),
       typeof getOwnedPlaylists === 'function' ? getOwnedPlaylists().catch(() => []) : Promise.resolve([]),
+      s.encryptUin && typeof getSavedPlaylists === 'function' ? getSavedPlaylists().catch(() => []) : Promise.resolve([]),
+      typeof getRecentTracks === 'function' ? getRecentTracks().catch(() => []) : Promise.resolve([]),
       purchasedPageData('1', 'albumlist', 12, 0).catch(() => null),
       featuredPlaylists(4).catch(() => []),
-      charts().catch(() => []),
       hotSearches().catch(() => []),
     ]);
 
     const albums = (albumsRes?.entries || []).map(entry => {
       const enriched = { ...entry, mid: entry.mid || entry.albummid || entry.album_mid || entry.albumMid || entry.albumMID };
-      return typeof albumOf === 'function' ? albumOf(enriched) : { id: String(enriched.mid || ''), name: entry.albumname || '' };
+      return mapAlbum(enriched);
     }).filter(a => a.id);
 
     const sections = [];
+    if (recentTracks.length) {
+      sections.push({
+        title: t('Recently Played'),
+        tracks: recentTracks.slice(0, 5),
+        morePage: recentTracks.length > 5 ? 'recent' : '',
+      });
+    }
     if (ownedLists.length) {
       sections.push({ title: t('My Playlists'), playlists: ownedLists });
+    }
+    if (savedLists.length) {
+      sections.push({ title: t('Saved Playlists'), playlists: savedLists });
     }
     if (albums.length) {
       sections.push({ title: t('Purchased Albums'), albums, morePage: 'purchased' });
     }
 
+    const usedCovers = new Set();
     const links = [
       {
         title: t('Purchased Music'),
         subtitle: t('Purchased songs and albums'),
-        imageUrl: albums[0]?.imageUrl || ownedLists[0]?.imageUrl || featuredRes[0]?.imageUrl || '',
+        imageUrl: pickDistinctCover([...albums.map(a => a.imageUrl), ...ownedLists.map(p => p.imageUrl), ...featuredRes.map(p => p.imageUrl)], usedCovers),
         page: 'purchased',
       },
       {
-        title: t('Playlist Square'),
-        subtitle: t('Explore categories and curated lists'),
-        imageUrl: featuredRes[0]?.imageUrl || ownedLists[0]?.imageUrl || '',
-        page: 'square',
-      },
-      {
-        title: t('Charts'),
-        subtitle: t('Top song rankings'),
-        imageUrl: chartsRes[0]?.imageUrl || featuredRes[1]?.imageUrl || '',
-        page: 'charts',
+        title: t('Music Hall'),
+        subtitle: t('Charts, singers & new releases'),
+        imageUrl: pickDistinctCover([...featuredRes.map(p => p.imageUrl), ...ownedLists.map(p => p.imageUrl)], usedCovers),
+        page: 'music-hall',
       },
       {
         title: t('Hot Searches'),
         subtitle: t('Trending searches on QQ Music'),
-        imageUrl: hotRes[0]?.imageUrl || chartsRes[1]?.imageUrl || '',
+        imageUrl: pickDistinctCover([...hotRes.map(h => h.imageUrl), ...featuredRes.map(p => p.imageUrl), ...ownedLists.map(p => p.imageUrl)], usedCovers),
         page: 'hot-search',
       },
     ];
     sections.push({ title: t('Explore'), links });
 
     const activeProfile = profile && (!profile.id || profile.id === s.musicid) ? profile : null;
+    const subtitle = vipInfo.label
+      ? (vipInfo.expiry ? `${vipInfo.label} · ${t('Valid until')} ${vipInfo.expiry}` : `${vipInfo.label} · QQ ${s.musicid}`)
+      : `QQ ${s.musicid}`;
+
+    const stats = [];
+    if (vipInfo.expiry) stats.push(`QQ ${s.musicid}`);
+    if (ownedLists.length) stats.push(`${ownedLists.length} ${t('owned playlists')}`);
+    if (savedLists.length) stats.push(`${savedLists.length} ${t('saved playlists')}`);
+    if (albums.length) stats.push(`${albums.length} ${t('purchased albums')}`);
+
     return {
       title: activeProfile?.name || s.nick || s.musicid,
-      subtitle: tier ? `${tier} · QQ ${s.musicid}` : `QQ ${s.musicid}`,
+      subtitle,
+      ...(stats.length ? { description: stats.join(' · ') } : {}),
       imageUrl: upgradeCover(activeProfile?.imageUrl || s.logo || ''),
       sections,
     };
@@ -852,6 +1379,15 @@ export function createBrowse({
 
   async function browse({ page }, profile) {
     if (page === 'playlists') return { title: t('Featured Playlists'), sections: [{ playlists: await featuredPlaylists() }] };
+    if (page === 'music-hall') return musicHallPage();
+    if (page === 'new-songs') return newSongsPage('5');
+    if (page && page.startsWith('new-songs:')) return newSongsPage(page.slice(10));
+    if (page === 'new-albums') return newAlbumsPage('1');
+    if (page && page.startsWith('new-albums:')) return newAlbumsPage(page.slice(11));
+    if (page === 'singers') return singersPage('-100');
+    if (page && page.startsWith('singers:')) return singersPage(page.slice(8));
+    if (page === 'radios') return radiosBrowsePage();
+    if (page === 'recent') return recentBrowsePage();
     if (page === 'square') return squarePage();
     if (page === 'square-tags') return squareAllTagsPage();
     if (page && page.startsWith('square-cat:')) return squareCategoryPage(page.slice(11));
@@ -879,7 +1415,12 @@ export function createBrowse({
     if (page === 'me') return myPage(profile);
     if (page && page.startsWith('shelf:')) {
       const shelf = resolveShelf(page.slice(6));
-      return { title: shelf.title, subtitle: t('Recommended Songs'), sections: [{ tracks: [...shelf.tracks] }] };
+      return {
+        title: shelf.title,
+        subtitle: t('Recommended Songs'),
+        description: shelfDescription(shelf.tracks),
+        sections: [{ tracks: [...shelf.tracks] }],
+      };
     }
     unavailable('Unknown browse page');
   }
@@ -908,7 +1449,7 @@ export function createBrowse({
     const info = first.data.dirinfo || {};
     const title = info.title || '';
     const imageUrl = upgradeCover(info.picurl || '');
-    const description = info.desc || '';
+    const description = cleanDescription(info.desc || '');
     const owner = info.host_nick || '';
     const total = Number(first.data.total_song_num) || 0;
 
@@ -1004,8 +1545,27 @@ export function createBrowse({
   function resolveShelf(key) {
     const s = qqReadSession();
     const owner = idOf(s?.musicid);
-    const shelf = key ? shelfCache.get(key) : null;
-    if (!s || !owner || !shelf || shelf.owner !== owner) {
+    if (!s || !owner || !key) unavailable('Recommendation list expired');
+    let shelf = shelfCache.get(key);
+    if ((!shelf || shelf.owner !== owner) && typeof storage?.get === 'function') {
+      try {
+        const saved = storage.get(SHELF_STORAGE_KEY);
+        if (
+          saved &&
+          saved.owner === owner &&
+          Number.isFinite(Number(saved.savedAt)) &&
+          Date.now() - Number(saved.savedAt) < SHELF_STORAGE_TTL_MS &&
+          Array.isArray(saved.items)
+        ) {
+          const hit = saved.items.find(item => item && item.key === key && Array.isArray(item.tracks) && item.tracks.length);
+          if (hit) {
+            shelf = { key: hit.key, title: hit.title, tracks: hit.tracks, owner };
+            rememberShelf(shelf);
+          }
+        }
+      } catch { /* ignore storage errors */ }
+    }
+    if (!shelf || shelf.owner !== owner) {
       unavailable('Recommendation list expired');
     }
     shelfCache.delete(key);
@@ -1038,11 +1598,14 @@ export function createBrowse({
       if (Number(info.recType) !== 10005) unavailable('This chart is not a song chart');
       const tracks = tracksOf(list(data.songInfoList, 'chart songs'));
       if (!tracks.length) unavailable('Chart songs are unavailable');
+      const updated = info.updateTime ? `${info.updateTime} ${t('Updated')}` : cleanDescription(info.updateTips || '');
+      const owner = [t('QQ Music Charts'), updated].filter(Boolean).join(' · ');
       return {
         id,
         name: info.title || '',
         imageUrl: upgradeCover(info.headPicUrl || info.frontPicUrl || ''),
-        description: info.intro || '',
+        description: cleanDescription(info.intro || ''),
+        owner,
         trackCount: Number(info.totalNum) || tracks.length,
         mine: true,
         fixed: true,
@@ -1063,7 +1626,7 @@ export function createBrowse({
         id,
         name: info.dissname || info.title || '',
         imageUrl: upgradeCover(info.logo || info.picurl || ''),
-        description: info.desc || '',
+        description: cleanDescription(info.desc || ''),
         owner: info.nickname || info.nick || '',
         trackCount,
         tracks,
@@ -1096,7 +1659,7 @@ export function createBrowse({
       id: idOf(item.dissid),
       name: item.dissname || '',
       imageUrl: upgradeCover(item.imgurl || ''),
-      description: item.introduction || '',
+      description: cleanDescription(item.introduction || ''),
       trackCount: Number(item.song_count) || 0,
       owner: item.creator?.name || '',
     })).filter(item => /^[1-9]\d*$/.test(item.id));
@@ -1290,6 +1853,10 @@ export function createBrowse({
     squareTabsWithCovers,
     categoryPlayTracks,
     hotSearches,
+    newSongs,
+    newAlbums,
+    singers,
+    officialRadioGroups,
     clearCaches,
   };
 }

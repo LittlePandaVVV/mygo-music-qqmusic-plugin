@@ -227,7 +227,7 @@ test('WeChat session auto-refreshes transparently on RPC credential rejection', 
   assert.equal(attempts, 2);
 });
 
-test('signed-in home deduplicates Daily 30, renders song shelves as cover cards, and omits duplicate Charts', async () => {
+test('signed-in home deduplicates Daily 30, renders top 3 song shelves as 6-track rows, and omits Music Hall sections', async () => {
   storage.set('qqmusic.auth.v1', signedSession);
   const mkSong = (id, mid, title) => ({
     id, mid, title, interval: 180,
@@ -255,7 +255,7 @@ test('signed-in home deduplicates Daily 30, renders song shelves as cover cards,
             }],
           }));
         }
-        // Page 2 returns a duplicate-title shelf (should merge into page 1) plus a distinct second shelf.
+        // Page 2 returns a duplicate-title shelf (should merge into page 1) plus 3 distinct shelves (Home caps at 3).
         return jsonRes(envelope({
           retcode: 0,
           load_mark: -1,
@@ -274,6 +274,18 @@ test('signed-in home deduplicates Daily 30, renders song shelves as cover cards,
               miscellany: { songList: '17,18' },
               v_niche: [{ v_card: [{ id: '17', type: 200 }] }],
             },
+            {
+              id: 207,
+              title_content: 'Chill Beats',
+              miscellany: { songList: '19,20' },
+              v_niche: [{ v_card: [{ id: '19', type: 200 }] }],
+            },
+            {
+              id: 207,
+              title_content: 'Overflow Shelf',
+              miscellany: { songList: '21,22' },
+              v_niche: [{ v_card: [{ id: '21', type: 200 }] }],
+            },
           ],
         }));
       }
@@ -290,7 +302,7 @@ test('signed-in home deduplicates Daily 30, renders song shelves as cover cards,
       }));
     }
     if (req.method === 'CgiGetTrackInfo') {
-      return jsonRes(envelope({ tracks: [10, 11, 12, 13, 14, 15, 16, 17, 18].map(id => mkSong(id, `S${id}`, `Song ${id}`)) }));
+      return jsonRes(envelope({ tracks: Array.from({ length: 13 }, (_, i) => mkSong(10 + i, `S${10 + i}`, `Song ${10 + i}`)) }));
     }
     if (req.method === 'GetRecommendFeed') {
       return jsonRes(envelope({ List: [{ Playlist: { basic: { tid: 801, title: 'Featured' } } }] }));
@@ -301,36 +313,41 @@ test('signed-in home deduplicates Daily 30, renders song shelves as cover cards,
   const page = await plugin.home();
   assert.equal(page.sections[0].title, 'Daily Picks');
   assert.equal(page.sections[0].tracks[0].id, 'DAILY1');
-  // Duplicate-title shelves across pages are merged and rendered as playable virtual playlists above Recommended for You.
-  assert.equal(page.sections[1].title, 'Recommended Songs');
-  assert.deepEqual(page.sections[1].playlists.map(p => p.name), ['Based on Jay', 'Night Drive Pop']);
-  assert.match(page.sections[1].playlists[0].imageUrl, /T002R500x500M000AL10\.jpg/);
-  const firstShelfId = page.sections[1].playlists[0].id;
-  const secondShelfId = page.sections[1].playlists[1].id;
+  // Duplicate-title shelves across pages are merged and top 3 shelves render right below Daily Picks as native track rows (max 6 tracks + See All).
+  assert.deepEqual(
+    page.sections.slice(1, 4).map(s => s.title),
+    ['Based on Jay', 'Night Drive Pop', 'Chill Beats'],
+  );
+  assert.equal(page.sections[1].tracks.length, 6);
+  assert.equal(page.sections[1].tracks[0].id, 'S10');
+  assert.match(page.sections[1].tracks[0].album.imageUrl, /T002R800x800M000AL10\.jpg/);
+  const firstShelfId = page.sections[1].morePage;
+  const secondShelfId = page.sections[2].morePage;
   assert.match(firstShelfId, /^shelf:[0-9a-f]{16}$/);
   assert.match(secondShelfId, /^shelf:[0-9a-f]{16}$/);
   assert.notEqual(firstShelfId, secondShelfId);
-  assert.equal(page.sections[1].playlists[0].trackCount, 7);
   // Daily 30 (subtype 510) is excluded because Daily Picks hero card already shows it;
-  // Featured Playlists & Charts are omitted from signed-in Home (already in sidebar).
-  assert.equal(page.sections[2].title, 'Recommended for You');
-  assert.deepEqual(page.sections[2].playlists.map(p => p.id), ['502']);
-  assert.equal(page.sections[2].morePage, 'square');
-  assert.equal(page.sections.length, 3);
+  // Recommended for You follows the 3 recommended song shelves.
+  assert.equal(page.sections[4].title, 'Recommended for You');
+  assert.deepEqual(page.sections[4].playlists.map(p => p.id), ['502']);
+  assert.equal(page.sections[4].morePage, 'square');
+  assert.equal(page.sections.length, 5);
 
-  // Opening the shelf via playlist() returns a native Play/Shuffle playlist view (mine+fixed hides invalid Save button) from cache.
+  // Clicking See All (browse) returns all 7 tracks plus artist summary from cache without extra requests.
   calls = [];
+  const shelfPage = await plugin.browse({ page: firstShelfId });
+  assert.equal(shelfPage.title, 'Based on Jay');
+  assert.equal(shelfPage.subtitle, 'Recommended Songs');
+  assert.equal(shelfPage.description, 'Artist');
+  assert.equal(shelfPage.sections[0].tracks.length, 7);
+  assert.equal(calls.length, 0);
+
+  // Opening the shelf via playlist() remains supported for backward compatibility.
   const shelfPl = await plugin.playlist({ id: firstShelfId });
   assert.equal(shelfPl.name, 'Based on Jay');
   assert.equal(shelfPl.mine, true);
   assert.equal(shelfPl.fixed, true);
   assert.equal(shelfPl.tracks.length, 7);
-  assert.equal(calls.length, 0);
-
-  // Legacy browse({ page: firstShelfId }) also continues to resolve from cache.
-  const shelfPage = await plugin.browse({ page: firstShelfId });
-  assert.equal(shelfPage.title, 'Based on Jay');
-  assert.equal(shelfPage.sections[0].tracks.length, 7);
   assert.equal(calls.length, 0);
 });
 
@@ -388,35 +405,35 @@ test('recommended song shelf cards never play the wrong playlist across reorder,
   };
 
   const home1 = await plugin.home();
-  const [jayOld, nightOld] = home1.sections[0].playlists;
+  const [jayOld, nightOld] = home1.sections;
   const home2 = await plugin.home();
-  const [nightNew, jayNew] = home2.sections[0].playlists;
+  const [nightNew, jayNew] = home2.sections;
 
   // Identical shelf keeps the same stable ID even after moving index; changed tracklist gets a distinct ID.
-  assert.equal(nightNew.id, nightOld.id);
-  assert.notEqual(jayNew.id, jayOld.id);
+  assert.equal(nightNew.morePage, nightOld.morePage);
+  assert.notEqual(jayNew.morePage, jayOld.morePage);
 
   calls = [];
-  const jayOldPl = await plugin.playlist({ id: jayOld.id });
+  const jayOldPl = await plugin.playlist({ id: jayOld.morePage });
   assert.equal(jayOldPl.name, 'Based on Jay');
   assert.deepEqual(jayOldPl.tracks.map(t => t.id), ['S10', 'S11']);
-  const jayOldBrowse = await plugin.browse({ page: jayOld.id });
+  const jayOldBrowse = await plugin.browse({ page: jayOld.morePage });
   assert.equal(jayOldBrowse.title, 'Based on Jay');
   assert.deepEqual(jayOldBrowse.sections[0].tracks.map(t => t.id), ['S10', 'S11']);
-  const jayNewPl = await plugin.playlist({ id: jayNew.id });
+  const jayNewPl = await plugin.playlist({ id: jayNew.morePage });
   assert.deepEqual(jayNewPl.tracks.map(t => t.id), ['S12', 'S13']);
   assert.equal(calls.length, 0);
 
-  // 2. Cache clear: old card expires cleanly instead of refetching and playing an unrelated recommendation list.
+  // 2. Cache clear: old shelf expires cleanly instead of refetching and playing an unrelated recommendation list.
   plugin.clearMediaCaches();
   calls = [];
-  await assert.rejects(() => plugin.playlist({ id: jayOld.id }), { code: 'unavailable' });
-  await assert.rejects(() => plugin.browse({ page: jayOld.id }), { code: 'unavailable' });
+  await assert.rejects(() => plugin.playlist({ id: jayOld.morePage }), { code: 'unavailable' });
+  await assert.rejects(() => plugin.browse({ page: jayOld.morePage }), { code: 'unavailable' });
   await assert.rejects(() => plugin.playlist({ id: 'shelf:0' }), { code: 'unavailable' });
   assert.equal(calls.length, 0);
 
   // 3. Account switch (signOut + signIn, direct qqFinishSignIn, and credential revocation):
-  //    Account A's cards never resolve to Account B's shelves or leak Account A's cached shelves.
+  //    Account A's shelves never resolve to Account B's shelves or leak Account A's cached shelves.
   let userFeed = uin => (uin === '11111'
     ? [{ title: 'Shared Title', ids: [101, 102] }]
     : [{ title: 'Shared Title', ids: [101, 102] }]);
@@ -441,53 +458,53 @@ test('recommended song shelf cards never play the wrong playlist across reorder,
 
   await plugin.qqFinishSignIn(acctA);
   const homeA = await plugin.home();
-  const cardA = homeA.sections[0].playlists[0];
+  const cardA = homeA.sections[0].morePage;
 
   // 3a. Direct qqFinishSignIn to Account B (without calling signOut first) invalidates Account A's shelf cache.
   await plugin.qqFinishSignIn(acctB);
   calls = [];
-  await assert.rejects(() => plugin.playlist({ id: cardA.id }), { code: 'unavailable' });
-  await assert.rejects(() => plugin.browse({ page: cardA.id }), { code: 'unavailable' });
+  await assert.rejects(() => plugin.playlist({ id: cardA }), { code: 'unavailable' });
+  await assert.rejects(() => plugin.browse({ page: cardA }), { code: 'unavailable' });
   assert.equal(calls.length, 0);
 
   // Even when Account B loads Home with the exact same title and song IDs, its key is scoped to Account B.
   const homeB = await plugin.home();
-  const cardB = homeB.sections[0].playlists[0];
-  assert.notEqual(cardB.id, cardA.id);
-  await assert.rejects(() => plugin.playlist({ id: cardA.id }), { code: 'unavailable' });
-  assert.deepEqual((await plugin.playlist({ id: cardB.id })).tracks.map(t => t.id), ['S101', 'S102']);
+  const cardB = homeB.sections[0].morePage;
+  assert.notEqual(cardB, cardA);
+  await assert.rejects(() => plugin.playlist({ id: cardA }), { code: 'unavailable' });
+  assert.deepEqual((await plugin.playlist({ id: cardB })).tracks.map(t => t.id), ['S101', 'S102']);
 
-  // 3b. signOut + signIn B also rejects Account A's card with zero refetches.
+  // 3b. signOut + signIn B also rejects Account A's shelf with zero refetches.
   plugin.signOut();
   await plugin.qqFinishSignIn(acctA);
-  const cardA2 = (await plugin.home()).sections[0].playlists[0];
+  const cardA2 = (await plugin.home()).sections[0].morePage;
   plugin.signOut();
   await plugin.qqFinishSignIn(acctB);
   calls = [];
-  await assert.rejects(() => plugin.playlist({ id: cardA2.id }), { code: 'unavailable' });
+  await assert.rejects(() => plugin.playlist({ id: cardA2 }), { code: 'unavailable' });
   assert.equal(calls.length, 0);
 
   // 3c. Direct session swap in storage (bypassing signOut/qqFinishSignIn) is still blocked by owner check.
   await plugin.qqFinishSignIn(acctA);
-  const cardA3 = (await plugin.home()).sections[0].playlists[0];
+  const cardA3 = (await plugin.home()).sections[0].morePage;
   storage.set('qqmusic.auth.v1', acctB);
   calls = [];
-  await assert.rejects(() => plugin.playlist({ id: cardA3.id }), { code: 'unavailable' });
-  await assert.rejects(() => plugin.browse({ page: cardA3.id }), { code: 'unavailable' });
+  await assert.rejects(() => plugin.playlist({ id: cardA3 }), { code: 'unavailable' });
+  await assert.rejects(() => plugin.browse({ page: cardA3 }), { code: 'unavailable' });
   assert.equal(calls.length, 0);
 
   // 3d. Account credential revocation via account() also clears cached shelves.
   await plugin.qqFinishSignIn(acctA);
-  const cardA4 = (await plugin.home()).sections[0].playlists[0];
+  const cardA4 = (await plugin.home()).sections[0].morePage;
   rejectAuth = true;
   assert.equal(await plugin.account(), null);
   calls = [];
-  await assert.rejects(() => plugin.playlist({ id: cardA4.id }), { code: 'unavailable' });
+  await assert.rejects(() => plugin.playlist({ id: cardA4 }), { code: 'unavailable' });
   assert.equal(calls.length, 0);
   rejectAuth = false;
 
   // 4. Concurrent refreshes:
-  // 4a. Slow older refresh finishing after a fast newer refresh does not overwrite the newer card's cache.
+  // 4a. Slow older refresh finishing after a fast newer refresh does not overwrite the newer shelf's cache.
   await plugin.qqFinishSignIn(acctA);
   let markOldInFlight;
   let releaseOld;
@@ -522,16 +539,16 @@ test('recommended song shelf cards never play the wrong playlist across reorder,
   await oldInFlight;
   const fastHomePromise = plugin.home();
   const fastHome = await fastHomePromise;
-  const freshCard = fastHome.sections[0].playlists[0];
+  const freshCard = fastHome.sections[0].morePage;
   releaseOld();
   const slowHome = await slowHomePromise;
-  const staleCard = slowHome.sections[0].playlists[0];
+  const staleCard = slowHome.sections[0].morePage;
 
   calls = [];
-  const freshPl = await plugin.playlist({ id: freshCard.id });
+  const freshPl = await plugin.playlist({ id: freshCard });
   assert.equal(freshPl.name, 'Fresh New Mix');
   assert.deepEqual(freshPl.tracks.map(t => t.id), ['S401', 'S402']);
-  const stalePl = await plugin.playlist({ id: staleCard.id });
+  const stalePl = await plugin.playlist({ id: staleCard });
   assert.equal(stalePl.name, 'Stale Old Mix');
   assert.deepEqual(stalePl.tracks.map(t => t.id), ['S301', 'S302']);
   assert.equal(calls.length, 0);
@@ -568,11 +585,11 @@ test('recommended song shelf cards never play the wrong playlist across reorder,
   await enteredInFlightA;
   await plugin.qqFinishSignIn(acctB);
   const activeHomeB = await plugin.home();
-  const activeCardB = activeHomeB.sections[0].playlists[0];
+  const activeCardB = activeHomeB.sections[0].morePage;
   releaseInFlightA();
   const droppedHomeA = await inFlightA;
-  assert.ok(!droppedHomeA.sections.some(sec => sec.title === 'Recommended Songs'));
-  assert.deepEqual((await plugin.playlist({ id: activeCardB.id })).tracks.map(t => t.id), ['S601', 'S602']);
+  assert.ok(!droppedHomeA.sections.some(sec => sec.morePage?.startsWith('shelf:')));
+  assert.deepEqual((await plugin.playlist({ id: activeCardB })).tracks.map(t => t.id), ['S601', 'S602']);
 
   // 4c. In-flight refresh completing after clearMediaCaches() does not repopulate cleared shelfCache.
   let pauseClearRace = false;
@@ -598,16 +615,16 @@ test('recommended song shelf cards never play the wrong playlist across reorder,
     throw new Error(`Unexpected: ${req.method}`);
   };
 
-  const beforeClearCard = (await plugin.home()).sections[0].playlists[0];
+  const beforeClearCard = (await plugin.home()).sections[0].morePage;
   pauseClearRace = true;
   const preClearHomePromise = plugin.home();
   await enteredClearRace;
   plugin.clearMediaCaches();
   releaseClearRace();
   const preClearHome = await preClearHomePromise;
-  assert.ok(!preClearHome.sections.some(sec => sec.title === 'Recommended Songs'));
+  assert.ok(!preClearHome.sections.some(sec => sec.morePage?.startsWith('shelf:')));
   calls = [];
-  await assert.rejects(() => plugin.playlist({ id: beforeClearCard.id }), { code: 'unavailable' });
+  await assert.rejects(() => plugin.playlist({ id: beforeClearCard }), { code: 'unavailable' });
   assert.equal(calls.length, 0);
 });
 
@@ -729,10 +746,10 @@ test('savePlaylist, hot comments + likeComment, played reporting, unavailable bi
 
   const searched = await plugin.search({ query: 'rights', kind: 'tracks', offset: 0 });
   assert.equal(searched.tracks[0].unavailable, true);
-  assert.match(searched.tracks[0].album.imageUrl, /T062R500x500M000SINGLE_PIC_MID\.jpg/);
+  assert.match(searched.tracks[0].album.imageUrl, /T062R800x800M000SINGLE_PIC_MID\.jpg/);
   assert.equal(searched.tracks[1].unavailable, undefined);
-  assert.match(searched.tracks[1].album.imageUrl, /T002R500x500M000ALBUM_HI\.jpg/);
-  assert.match(searched.tracks[1].artists[0].imageUrl, /T001R500x500M000ART_HI\.jpg/);
+  assert.match(searched.tracks[1].album.imageUrl, /T002R800x800M000ALBUM_HI\.jpg/);
+  assert.match(searched.tracks[1].artists[0].imageUrl, /T001R800x800M000ART_HI\.jpg/);
 
   await plugin.savePlaylist({ id: '123456', on: true });
   await plugin.savePlaylist({ id: '123456', on: false });
@@ -866,9 +883,11 @@ test('category cover batching populates square, tags, subcategories, and categor
   const sq = await plugin.browse({ page: 'square' });
   const catLinks = sq.sections[0].links;
   assert.equal(batchCalls, 1);
-  assert.equal(catLinks[0].imageUrl, 'https://qpic.y.qq.com/cat/3903/600');
-  assert.equal(catLinks[1].imageUrl, 'https://qpic.y.qq.com/cat/9527/600');
-  assert.equal(catLinks[2].imageUrl, 'https://qpic.y.qq.com/head/600'); // All Categories gets a real cover
+  // Official Playlists (3317) is always pinned first in Categories, followed by GetSquareTab items and All Categories.
+  assert.equal(catLinks[0].imageUrl, 'https://qpic.y.qq.com/cat/3317/600');
+  assert.equal(catLinks[1].imageUrl, 'https://qpic.y.qq.com/cat/3903/600');
+  assert.equal(catLinks[2].imageUrl, 'https://qpic.y.qq.com/cat/9527/600');
+  assert.equal(catLinks[3].imageUrl, 'https://qpic.y.qq.com/head/600'); // All Categories gets a real cover
 
   // square-tags reuses cached 3903 cover and fetches only missing 42.
   const tags = await plugin.browse({ page: 'square-tags' });
@@ -964,11 +983,13 @@ test('hot searches, membership My Page, style radio stations, and suggest cachin
     }
     const body = JSON.parse(init.body);
     if (body.req_1) {
-      return jsonRes({
-        code: 0,
-        req_0: { code: 0, data: { content: { v_item: [{ basic: { tid: 1, title: 'G1', cover: { default_url: 'http://qpic.y.qq.com/s1/300' } } }] } } },
-        req_1: { code: 0, data: { content: { v_item: [{ basic: { tid: 2, title: 'G2', cover: { default_url: 'http://qpic.y.qq.com/s2/300' } } }] } } },
-      });
+      const out = { code: 0 };
+      for (const [k, req] of Object.entries(body)) {
+        if (!k.startsWith('req_')) continue;
+        const cid = req.param.category_id;
+        out[k] = { code: 0, data: { content: { v_item: [{ basic: { tid: cid, title: `G${cid}`, cover: { default_url: `http://qpic.y.qq.com/s${cid}/300` } } }] } } };
+      }
+      return jsonRes(out);
     }
     const req = body.req_0;
     if (req.method === 'GetAll') {
@@ -1017,11 +1038,11 @@ test('hot searches, membership My Page, style radio stations, and suggest cachin
     throw new Error(`Unexpected: ${url} ${req.method}`);
   };
 
-  // Charts page includes Hot Searches section with upgraded 500x500 covers.
+  // Charts page includes Hot Searches section with upgraded 800x800 covers.
   const charts = await plugin.browse({ page: 'charts' });
   const hotSec = charts.sections.find(s => s.title === 'Hot Searches');
   assert.ok(hotSec);
-  assert.equal(hotSec.links[0].imageUrl, 'https://y.gtimg.cn/music/photo_new/T002R500x500M000001.jpg');
+  assert.equal(hotSec.links[0].imageUrl, 'https://y.gtimg.cn/music/photo_new/T002R800x800M000001.jpg');
 
   // Opening a hot search topic searches matching playable tracks.
   const topic = await plugin.browse({ page: hotSec.links[0].page });
@@ -1036,13 +1057,13 @@ test('hot searches, membership My Page, style radio stations, and suggest cachin
   const explore = me.sections.find(s => s.title === 'Explore');
   assert.ok(explore.links.every(l => l.imageUrl));
 
-  // Style radio stations cap at <=4 (activating MyGo Music's native segmented radio card) with real covers.
+  // Style radio fallback (when GetRadiolist is unavailable) skips non-music tabs (3317/9527) and caps at <=4.
   const sts = await plugin.stations();
   assert.ok(sts.length <= 4);
   assert.equal(sts[0].id, 'personal-fm');
   assert.ok(sts[0].imageUrl);
   assert.equal(sts[1].id, 'cat:3420:0');
-  assert.equal(sts[1].imageUrl, 'https://qpic.y.qq.com/s1/600');
+  assert.equal(sts[1].imageUrl, 'https://qpic.y.qq.com/s3420/600');
   const batch = await plugin.stationNext({ id: 'cat:3420:0' });
   assert.equal(batch.length, 15);
 
@@ -1206,8 +1227,10 @@ test('WeChat refresh works across multi-step library writes, custom comm authst,
   const slowSearch = plugin.search({ query: 'refresh', kind: 'tracks', offset: 0 });
   await slowRejectEntered;
   const homePage = await plugin.home();
-  assert.equal(homePage.sections[0].title, 'Recommended Songs');
-  assert.equal(homePage.sections[1].playlists[0].id, '777');
+  assert.equal(homePage.sections[0].title, 'Recommended for You');
+  assert.equal(homePage.sections[0].playlists[0].id, '777');
+  assert.equal(homePage.sections[1].title, 'Mix');
+  assert.equal(homePage.sections[1].tracks[0].id, 'SH10');
   assert.equal(loginCalls, 1);
   // Now release the staggered 104401 from slowSearch; it must reuse W_new2 without a 2nd Login call!
   releaseDelayed104401();
@@ -1524,7 +1547,7 @@ test('volume null/empty guards, https ws6 detection, set-cookie fallback, album 
   };
   const sr = await plugin.search({ query: 'pmid', kind: 'tracks', offset: 0 });
   assert.equal(sr.tracks[0].album.id, '');
-  assert.match(sr.tracks[0].album.imageUrl, /T002R500x500M000PHOTO_1\.jpg/);
+  assert.match(sr.tracks[0].album.imageUrl, /T002R800x800M000PHOTO_1\.jpg/);
 
   const me = await plugin.browse({ page: 'me' });
   assert.equal(me.sections[0].title, 'My Playlists');
@@ -1651,7 +1674,7 @@ test('wechatRandom multi-cookie fallback, lyric entity decoding, search loop gua
     throw new Error(`Unexpected: ${req.method}`);
   };
   const homeDollar = await plugin.home();
-  assert.equal(homeDollar.sections[0].playlists[0].name, "Based on Ty Dolla $ign & $$ & $' & $&");
+  assert.equal(homeDollar.sections[0].title, "Based on Ty Dolla $ign & $$ & $' & $&");
 
   // 6. allSongs() continues sequentially from offsets[i] + rawLen after a short prefetched CgiGetDiss page.
   const seenBegins = [];
@@ -1700,4 +1723,285 @@ test('wechatRandom multi-cookie fallback, lyric entity decoding, search loop gua
   // 8. played() swallows transient get_song_detail_yqq errors when songId is uncached.
   respond = () => jsonRes({}, 503);
   await assert.doesNotReject(() => plugin.played({ id: 'UNCACHED_MID_503' }));
+});
+
+test('P0 helpers: 800px cover upgrade keeps T003 at 500px, cleans <br>/HTML descriptions, formats play counts, prioritizes Daily Picks, and dedupes shelf covers', () => {
+  // T001/T002/T062 upgrade to 800x800 (including .webp), while T003 charts stay at 500x500 (800 returns 404).
+  assert.equal(
+    plugin.upgradeCover('http://y.gtimg.cn/music/photo_new/T001R300x300M0000025NhlN2yWrP4.webp'),
+    'https://y.gtimg.cn/music/photo_new/T001R800x800M0000025NhlN2yWrP4.webp',
+  );
+  assert.equal(
+    plugin.upgradeCover('http://y.gtimg.cn/music/photo_new/T002R500x500M000ALB1.jpg'),
+    'https://y.gtimg.cn/music/photo_new/T002R800x800M000ALB1.jpg',
+  );
+  assert.equal(
+    plugin.upgradeCover('http://y.gtimg.cn/music/photo_new/T062R300x300M000S1.jpg'),
+    'https://y.gtimg.cn/music/photo_new/T062R800x800M000S1.jpg',
+  );
+  assert.equal(
+    plugin.upgradeCover('http://y.gtimg.cn/music/photo_new/T003R300x300M000CHART1.jpg'),
+    'https://y.gtimg.cn/music/photo_new/T003R500x500M000CHART1.jpg',
+  );
+  assert.equal(
+    plugin.upgradeCover('http://y.gtimg.cn/music/photo_new/T003R500x500M000CHART1.jpg'),
+    'https://y.gtimg.cn/music/photo_new/T003R500x500M000CHART1.jpg',
+  );
+
+  // cleanDescription strips <br>, real HTML tags, and decodes HTML entities without eating math <.
+  assert.equal(
+    plugin.cleanDescription('1. 榜单定义：飙升榜。<br>2. 更新频率：每日更新。&nbsp;<br/>3. A &amp; B &lt; 3 <p>OK</p>'),
+    '1. 榜单定义：飙升榜。 2. 更新频率：每日更新。 3. A & B < 3 OK',
+  );
+
+  // formatCount / formatPlayCount respect language.
+  assert.equal(plugin.formatCount(18633712, 'zh-CN'), '1863.4万');
+  assert.equal(plugin.formatPlayCount(150000000, 'zh-CN'), '1.5亿次播放');
+  assert.equal(plugin.formatPlayCount(1860000, 'en'), '1.9M plays');
+
+  // recommendedPlaylists attaches play count or recommendation text as owner.
+  const recs = plugin.recommendedPlaylists([
+    { id: '101', type: 500, subtype: 0, jumptype: 10014, title: 'Hit Mix', cover: 'a.jpg', cnt: 3562000 },
+    { id: '102', type: 500, subtype: 0, jumptype: 10014, title: 'Curated', cover: 'b.jpg', rcmdcontent: '官方编辑推荐' },
+  ], { lang: 'zh-CN' });
+  assert.equal(recs[0].owner, '356.2万次播放');
+  assert.equal(recs[1].owner, '官方编辑推荐');
+
+  // prioritizeDailyPicks puts playable+covered tracks in top 3 and pushes unavailable tracks to the end.
+  const ordered = plugin.prioritizeDailyPicks([
+    { id: 'u1', unavailable: true, album: { imageUrl: 'u.jpg' } },
+    { id: 'nc1', album: { imageUrl: '' } },
+    { id: 'ok1', album: { imageUrl: '1.jpg' } },
+    { id: 'ok2', album: { imageUrl: '2.jpg' } },
+    { id: 'ok3', album: { imageUrl: '3.jpg' } },
+    { id: 'ok4', album: { imageUrl: '4.jpg' } },
+  ]);
+  assert.deepEqual(ordered.map(t => t.id), ['ok1', 'ok2', 'ok3', 'nc1', 'ok4', 'u1']);
+
+  // dedupeShelfCovers avoids repeating the same cover across adjacent shelves.
+  const covers = plugin.dedupeShelfCovers([
+    { tracks: [{ album: { imageUrl: 'same.jpg' } }, { album: { imageUrl: 'alt1.jpg' } }] },
+    { tracks: [{ album: { imageUrl: 'same.jpg' } }, { album: { imageUrl: 'alt2.jpg' } }] },
+  ]);
+  assert.deepEqual(covers, ['same.jpg', 'alt2.jpg']);
+});
+
+test('P1/P2/P3: Music Hall, New Songs, New Albums, Singers, Official Radios, Charts detail cleaning, VIP expiry My Page, Recent plays, and shelf persistence', async () => {
+  storage.set('qqmusic.auth.v1', signedSession);
+  const mkSong = (id, mid, title, alMid = `AL${id}`) => ({
+    id, mid, title, interval: 210,
+    singer: [{ mid: `AR${id}`, name: `Artist ${id}` }],
+    album: { mid: alMid, name: `Album ${id}` },
+  });
+
+  respond = (url, init) => {
+    if (url.includes('/v8/fcg-bin/fcg_v8_radiosonglist.fcg')) {
+      return jsonRes({ code: 0, data: [mkSong(901, 'CGI_R1', 'CGI Radio 1'), mkSong(902, 'CGI_R2', 'CGI Radio 2')] });
+    }
+    if (url.includes('/shop/fcgi-bin/fcg_get_order')) {
+      return jsonRes({ code: 0, data: { total: 1, albumlist: [{ albummid: 'BUY_AL1', albumname: 'Bought LP', release_time: '2026-01-01' }] } });
+    }
+    const body = JSON.parse(init.body);
+    const req = body.req_0;
+    if (req.method === 'get_new_song_info') {
+      return jsonRes(envelope({ songlist: [mkSong(1, 'NS1', 'New Hit 1'), mkSong(2, 'NS2', 'New Hit 2')] }));
+    }
+    if (req.method === 'get_new_album_info') {
+      return jsonRes(envelope({
+        albums: [
+          { mid: 'NAL1', name: 'Fresh Album', release_time: '2026-12-29', photo: { pic_mid: 'NAL1_1' }, singers: [{ mid: 'SAR1', name: 'Jay' }] },
+        ],
+      }));
+    }
+    if (req.method === 'GetSingerListIndex') {
+      return jsonRes(envelope({
+        singerlist: [
+          { singer_mid: '0025NhlN2yWrP4', singer_name: '周杰伦', singer_pic: 'http://y.gtimg.cn/music/photo_new/T001R300x300M0000025NhlN2yWrP4.webp' },
+        ],
+      }));
+    }
+    if (req.method === 'GetRadiolist') {
+      return jsonRes(envelope({
+        radio_list: [
+          {
+            id: 48, title: '热门', list: [
+              { id: 99, title: '猜你喜欢', listenNum: 46665, pic_url: 'https://y.gtimg.cn/radio/99.png' },
+              { id: 101, title: '随心听', listenNum: 48000, pic_url: 'https://y.gtimg.cn/radio/101.png' },
+            ],
+          },
+          {
+            id: 54, title: '主题', list: [
+              { id: 199, title: '热歌', listenNum: 34272, pic_url: 'https://y.gtimg.cn/radio/199.png' },
+              { id: 126, title: '新歌', listenNum: 44811, pic_url: 'https://y.gtimg.cn/radio/126.png' },
+              { id: 345, title: '流行', listenNum: 44758, pic_url: 'https://y.gtimg.cn/radio/345.png' },
+            ],
+          },
+          {
+            id: 55, title: '心情', list: [
+              { id: 201, title: '治愈', listenNum: 12000, pic_url: 'https://y.gtimg.cn/radio/201.png' },
+              { id: 199, title: '热歌', listenNum: 34272, pic_url: 'https://y.gtimg.cn/radio/199.png' },
+            ],
+          },
+        ],
+      }));
+    }
+    if (req.method === 'get_radio_track') {
+      if (req.param.id === 199) {
+        return jsonRes(envelope({ tracks: [mkSong(701, 'RAD1', 'Radio Track 1')] }));
+      }
+      return jsonRes(envelope({ tracks: [] }));
+    }
+    if (req.method === 'GetRecommendFeed') {
+      return jsonRes(envelope({ List: [{ Playlist: { basic: { tid: 88, title: 'Square Pick', desc: 'A<br>B', play_cnt: 250000, cover: { default_url: 'http://qpic.y.qq.com/sq/300' } } } }] }));
+    }
+    if (req.method === 'GetAll') {
+      return jsonRes(envelope({
+        group: [{
+          groupName: '巅峰榜',
+          toplist: [{
+            topId: 62, recType: 10005, title: '飙升榜', totalNum: 100, updateTips: '每日更新', listenNum: 18633712,
+            headPicUrl: 'http://y.gtimg.cn/music/photo_new/T003R500x500M000TOP62.jpg',
+            intro: '1. 定义。<br>2. 每日更新。',
+            song: [{ title: '99%', singerName: '丁程鑫' }],
+          }],
+        }],
+      }));
+    }
+    if (req.method === 'GetDetail') {
+      return jsonRes(envelope({
+        data: {
+          recType: 10005, title: '飙升榜', totalNum: 100, updateTime: '2026-12-29',
+          headPicUrl: 'http://y.gtimg.cn/music/photo_new/T003R500x500M000TOP62.jpg',
+          intro: '1. 榜单定义。<br>2. 更新频率：每日更新。',
+        },
+        songInfoList: [mkSong(620, 'CH1', '99%')],
+      }));
+    }
+    if (req.method === 'GetHotkeyForQQMusicPC') {
+      return jsonRes(envelope({ ret_code: 0, vec_hotkey: [{ query: '周杰伦', title: '周杰伦', cover_pic_url: 'http://y.gtimg.cn/music/photo_new/T002R300x300M000HOT.jpg' }] }));
+    }
+    if (req.method === 'SRFVipQuery_V2') {
+      return jsonRes(envelope({ infoMap: { '12345': { HugeVip: 1, iVipFlag: 1 } } }));
+    }
+    if (req.method === 'vip_login_base') {
+      return jsonRes(envelope({ identity: { HugeVipEnd: '2027-06-30 23:59:59', overdate: '2026-12-31' } }));
+    }
+    if (req.method === 'GetPlaylistByUin') {
+      return jsonRes(envelope({ v_playlist: [{ tid: 9001, dirId: 1, dirName: 'Owned', desc: 'Hi<br/>All', songNum: 10 }] }));
+    }
+    if (req.method === 'CgiGetPlaylistFavInfo') {
+      return jsonRes(envelope({ v_list: [{ tid: 9002, name: 'Saved Fav', songNum: 20 }], hasmore: 0 }));
+    }
+    if (req.method === 'GetPlayRecentlyInfo') {
+      return jsonRes(envelope({ songList: [{ track: mkSong(801, 'REC_CLOUD1', 'Cloud Recent 1') }] }));
+    }
+    if (req.method === 'uniform_get_Dissinfo') {
+      return jsonRes(envelope({ songlist: [mkSong(10, 'D1', 'Daily 1')] }));
+    }
+    if (req.method === 'get_recommend_feed') {
+      if (body.comm.platform === 'wk_v17') {
+        return jsonRes(envelope({
+          retcode: 0, load_mark: -1,
+          v_shelf: [
+            { id: 207, title_content: 'Shelf A', miscellany: { songList: '21,22' }, v_niche: [{ v_card: [{ id: '21', type: 200 }] }] },
+            { id: 207, title_content: 'Shelf B', miscellany: { songList: '23,24' }, v_niche: [{ v_card: [{ id: '23', type: 200 }] }] },
+          ],
+        }));
+      }
+      return jsonRes(envelope({
+        retcode: 0,
+        v_shelf: [{ v_niche: [{ v_card: [{ id: '502', type: 500, subtype: 0, jumptype: 10014, title: 'Daily Mix', cover: 'mix.jpg', cnt: 240000 }] }] }],
+      }));
+    }
+    if (req.method === 'CgiGetTrackInfo') {
+      // Shelf A and Shelf B share AL_SHARED on track 1, so dedupeShelfCovers picks AL24 for Shelf B!
+      return jsonRes(envelope({
+        tracks: [
+          mkSong(21, 'S21', 'Song 21', 'AL_SHARED'),
+          mkSong(22, 'S22', 'Song 22', 'AL22'),
+          mkSong(23, 'S23', 'Song 23', 'AL_SHARED'),
+          mkSong(24, 'S24', 'Song 24', 'AL24'),
+        ],
+      }));
+    }
+    if (req.method === 'ReportPlayRecentlyInfo' || req.method === 'ListeningMusicReport') {
+      return jsonRes(envelope({ ret: 0, code: 0, timeList: [{ type: 2, code: 0 }] }));
+    }
+    throw new Error(`Unexpected: ${url} ${req.method}`);
+  };
+
+  // 1. Music Hall aggregates channels, New Songs, New Albums (800px pic_mid), Singers (circular 800px), and Peak Charts (no Official Radios).
+  const hall = await plugin.browse({ page: 'music-hall' });
+  assert.equal(hall.title, 'Music Hall');
+  assert.deepEqual(hall.sections[0].links.map(l => l.page), ['square', 'charts', 'singers', 'new-songs', 'new-albums', 'hot-search']);
+  assert.equal(hall.sections[1].tracks[0].id, 'NS1');
+  assert.equal(hall.sections[2].albums[0].id, 'NAL1');
+  assert.match(hall.sections[2].albums[0].imageUrl, /T002R800x800M000NAL1_1\.jpg/);
+  assert.equal(hall.sections[3].artists[0].id, '0025NhlN2yWrP4');
+  assert.match(hall.sections[3].artists[0].imageUrl, /T001R800x800M0000025NhlN2yWrP4\.webp/);
+  assert.equal(hall.sections[4].title, 'Peak Charts');
+  assert.equal(hall.sections[4].playlists[0].id, 'chart:62');
+  assert.equal(hall.sections[4].morePage, 'charts');
+  assert.ok(!hall.sections.some(s => s.title === 'Official Radios'));
+
+  // 2. Sub-pages: new-songs, new-albums, singers, radios.
+  const nsPage = await plugin.browse({ page: 'new-songs:1' });
+  assert.equal(nsPage.sections[0].links.length, 6);
+  assert.equal(nsPage.sections[1].tracks[0].id, 'NS1');
+  const naPage = await plugin.browse({ page: 'new-albums:2' });
+  assert.equal(naPage.sections[0].links.length, 5);
+  assert.equal(naPage.sections[1].albums[0].id, 'NAL1');
+  const sgPage = await plugin.browse({ page: 'singers:200' });
+  assert.equal(sgPage.sections[0].links.length, 6);
+  assert.equal(sgPage.sections[1].artists[0].name, '周杰伦');
+  const radPage = await plugin.browse({ page: 'radios' });
+  assert.equal(radPage.sections.length, 3);
+  assert.equal(radPage.sections[0].stations[0].id, 'personal-fm');
+
+  // 3. Full official stations() (>4 stations so MyGo Music keeps 1 hero card with no switch + full station grid) + stationNext('radio:199').
+  const sts = await plugin.stations();
+  assert.deepEqual(sts.map(s => s.id), ['personal-fm', 'radio:199', 'radio:126', 'radio:345', 'radio:201']);
+  assert.equal(sts[0].name, 'Guess You Like');
+  assert.equal(sts[1].description, '主题 · 34.3K listening');
+  assert.equal(sts[4].description, '心情 · 12K listening');
+  const radTracks = await plugin.stationNext({ id: 'radio:199' });
+  assert.ok(radTracks.some(tr => tr.id === 'RAD1'));
+  assert.ok(radTracks.some(tr => tr.id === 'CGI_R1'));
+
+  // 4. Charts card metadata & Chart detail <br> cleaning + T003 kept at 500x500.
+  const chartsPage = await plugin.browse({ page: 'charts' });
+  const chartCard = chartsPage.sections[0].playlists[0];
+  assert.equal(chartCard.owner, '每日更新 · TOP1 99%');
+  assert.equal(chartCard.description, '1. 定义。 2. 每日更新。');
+  assert.equal(chartCard.imageUrl, 'https://y.gtimg.cn/music/photo_new/T003R500x500M000TOP62.jpg');
+  const chartDetail = await plugin.playlist({ id: 'chart:62' });
+  assert.equal(chartDetail.description, '1. 榜单定义。 2. 更新频率：每日更新。');
+  assert.equal(chartDetail.owner, 'QQ Music Charts · 2026-12-29 Updated');
+
+  // 5. Personalized signed-in Home has Daily Picks, song shelves as native track rows, then Recommended for You (no Music Hall overlap).
+  const homePage = await plugin.home();
+  assert.deepEqual(
+    homePage.sections.map(s => s.title),
+    ['Daily Picks', 'Shelf A', 'Shelf B', 'Recommended for You'],
+  );
+  assert.deepEqual(homePage.sections[1].tracks.map(tr => tr.id), ['S21', 'S22']);
+  assert.match(homePage.sections[1].morePage, /^shelf:[0-9a-f]{16}$/);
+  assert.deepEqual(homePage.sections[2].tracks.map(tr => tr.id), ['S23', 'S24']);
+  assert.equal(homePage.sections[3].playlists[0].owner, '240K plays');
+  assert.ok(storage.get('qqmusic.shelves.v1')?.items?.length === 2);
+
+  // 6. My Page includes VIP expiry date, multi-line description stats, Recently Played, Owned & Saved playlists.
+  await plugin.played({ id: 'NS2' });
+  const recentList = await plugin.recent();
+  assert.deepEqual(recentList.map(tr => tr.id), ['REC_CLOUD1', 'NS2']);
+
+  const me = await plugin.browse({ page: 'me' });
+  assert.equal(me.subtitle, 'Super VIP · Valid until 2027-06-30');
+  assert.match(me.description, /QQ 12345/);
+  assert.ok(me.sections.some(s => s.title === 'Recently Played' && s.tracks[0].id === 'REC_CLOUD1'));
+  assert.ok(me.sections.some(s => s.title === 'My Playlists' && s.playlists[0].description === 'Hi All'));
+  assert.ok(me.sections.some(s => s.title === 'Saved Playlists' && s.playlists[0].id === '9002'));
+
+  const recentPage = await plugin.browse({ page: 'recent' });
+  assert.equal(recentPage.sections[0].tracks[0].id, 'REC_CLOUD1');
 });

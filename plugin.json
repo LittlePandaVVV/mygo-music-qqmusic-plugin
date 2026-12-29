@@ -1,7 +1,7 @@
 {
   "id": "qqmusic",
   "name": "QQ Music",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "minAppVersion": "0.1.23",
   "main": "dist/index.js",
   "icon": "icon.png",
@@ -36,11 +36,10 @@
     }
   ],
   "navigation": [
-    { "builtin": "home" },
-    { "title": "Playlist Square", "page": "square", "icon": "playlist" },
-    { "title": "Charts", "page": "charts", "icon": "chart" },
+    { "title": "For You", "builtin": "home" },
+    { "title": "Music Hall", "page": "music-hall", "icon": "star" },
+    { "builtin": "stations" },
     { "builtin": "savedAlbums" },
-    { "title": "Purchased", "page": "purchased", "icon": "star" },
-    { "builtin": "stations" }
+    { "title": "Purchased", "page": "purchased", "icon": "note" }
   ]
 }
