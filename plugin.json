@@ -1,7 +1,7 @@
 {
   "id": "qqmusic",
   "name": "QQ Music",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "minAppVersion": "0.1.23",
   "main": "dist/index.js",
   "icon": "icon.png",

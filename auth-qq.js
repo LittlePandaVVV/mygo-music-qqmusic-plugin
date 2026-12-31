@@ -59,8 +59,8 @@ function session(body) {
   const id = typeof data.musicid === "string" ? data.musicid : Number.isSafeInteger(data.musicid) ? String(data.musicid) : "";
   if (!/^\d+$/.test(id) || !/[1-9]/.test(id) || typeof data.musickey !== "string" || !data.musickey || /[;\s]/.test(data.musickey) || Number(data.loginType) !== 2) throw new Error("QQ login: invalid session");
   const result = { musicid: id, musickey: data.musickey, loginType: 2 };
-  for (const key of ["nick", "logo", "encryptUin", "openid", "refresh_token", "unionid", "refresh_key"]) if (typeof data[key] === "string" && data[key]) result[key] = data[key];
-  for (const key of ["musickeyCreateTime", "keyExpiresIn"]) { const n = Number(data[key]); if (Number.isSafeInteger(n) && n > 0) result[key] = n; }
+  for (const key of ["nick", "logo", "encryptUin", "openid", "access_token", "refresh_token", "unionid", "refresh_key"]) if (typeof data[key] === "string" && data[key]) result[key] = data[key];
+  for (const key of ["musickeyCreateTime", "keyExpiresIn", "expired_at"]) { const n = Number(data[key]); if (Number.isSafeInteger(n) && n > 0) result[key] = n; }
   if (result.musickeyCreateTime && result.keyExpiresIn && Date.now() / 1000 >= result.musickeyCreateTime + result.keyExpiresIn) throw new Error("QQ login: expired session");
   return result;
 }

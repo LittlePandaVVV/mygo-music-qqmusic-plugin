@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createCipheriv, createDecipheriv, createHash, createPublicKey, publicEncrypt, constants } from 'node:crypto';
-import { wechatSignIn, refreshWechatSession } from './auth-wechat.js';
+import { wechatSignIn, refreshWechatSession, refreshSession } from './auth-wechat.js';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -62,6 +62,120 @@ test('refreshWechatSession attaches QQ error codes and normalizes numeric expiry
     () => refreshWechatSession(prev, async () => Response.json({ code: 0, req: { code: 104401, data: {} } })),
     err => err.qqGlobalCode === 0 && err.qqCode === 104401,
   );
+});
+
+test('refreshSession bootstraps device for QQ loginType=2 and sends Lilt-compatible renewal parameters', async () => {
+  const prev = {
+    musicid: '10001',
+    musickey: 'Q_H_L_old',
+    loginType: 2,
+    openid: 'open-qq',
+    access_token: 'acc-qq',
+    expired_at: 1899999000,
+    refresh_token: 'rt-qq',
+    unionid: 'uni-qq',
+    encryptUin: 'enc-qq',
+  };
+  let qimeiCalls = 0, sessionCalls = 0, loginCalls = 0;
+  const mockFetch = async (url, opts = {}) => {
+    if (url.includes('api.tencentmusic.com')) {
+      qimeiCalls++;
+      return Response.json({ data: JSON.stringify({ data: { q16: 'q16-qq', q36: 'q36-qq' } }) });
+    }
+    const body = JSON.parse(opts.body);
+    if (body.req_0?.method === 'GetSession') {
+      sessionCalls++;
+      assert.equal(opts.headers?.Cookie, undefined);
+      assert.equal(body.comm.QIMEI, 'q16-qq');
+      return Response.json({ code: 0, req_0: { code: 0, data: { session: { uid: 'u9', sid: 's9' } } } });
+    }
+    if (body.req?.method === 'Login') {
+      loginCalls++;
+      assert.equal(body.comm.tmeLoginType, 2);
+      assert.equal(body.comm.qq, '10001');
+      assert.equal(body.comm.authst, 'Q_H_L_old');
+      assert.equal(body.comm.uid, 'u9');
+      assert.equal(body.comm.sid, 's9');
+      assert.equal(opts.headers.Cookie, 'uin=10001; qqmusic_uin=10001; qm_keyst=Q_H_L_old; qqmusic_key=Q_H_L_old');
+      const p = body.req.param;
+      assert.strictEqual(p.musicid, 10001);
+      assert.equal(p.str_musicid, undefined);
+      assert.equal(p.unionid, undefined);
+      assert.equal(p.openid, 'open-qq');
+      assert.equal(p.access_token, 'acc-qq');
+      assert.strictEqual(p.expired_in, 1899999000);
+      assert.equal(p.refresh_token, 'rt-qq');
+      assert.equal(p.musickey, 'Q_H_L_old');
+      assert.strictEqual(p.loginMode, 2);
+      return Response.json({
+        code: 0,
+        req: {
+          code: 0,
+          data: {
+            musicid: 10001,
+            musickey: 'Q_H_L_new',
+            loginType: 2,
+            refresh_token: 'rt-qq-2',
+            keyExpiresIn: 259200,
+          },
+        },
+      });
+    }
+    throw new Error('Unexpected URL ' + url);
+  };
+  const next = await refreshSession(prev, mockFetch, { randomBytes: n => new Uint8Array(n).fill(1) });
+  assert.equal(qimeiCalls, 1);
+  assert.equal(sessionCalls, 1);
+  assert.equal(loginCalls, 1);
+  assert.equal(next.musicid, '10001');
+  assert.equal(next.musickey, 'Q_H_L_new');
+  assert.equal(next.loginType, 2);
+  assert.equal(next.refresh_token, 'rt-qq-2');
+  assert.equal(next.access_token, 'acc-qq');
+  assert.equal(next.expired_at, 1899999000);
+  assert.equal(next.openid, 'open-qq');
+  assert.equal(next.unionid, 'uni-qq');
+  assert.equal(next.encryptUin, 'enc-qq');
+  assert.equal(next.device.uid, 'u9');
+  assert.equal(next.device.sid, 's9');
+  assert.ok(next.musickeyCreateTime > 0);
+  assert.equal(next.keyExpiresIn, 259200);
+});
+
+test('refreshSession retries once with a freshly bootstrapped device when cached device is rejected', async () => {
+  const prev = {
+    musicid: '55555',
+    musickey: 'W_old',
+    loginType: 1,
+    refresh_key: 'rk',
+    device: { androidId: 'old', openUdid: 'old', imei: '1', qimei: 'q-old', qimei36: 'q36-old', uid: 'stale-u', sid: 'stale-s' },
+  };
+  let loginCalls = 0;
+  const mockFetch = async (url, opts = {}) => {
+    if (url.includes('api.tencentmusic.com')) {
+      return Response.json({ data: JSON.stringify({ data: { q16: 'q-fresh', q36: 'q36-fresh' } }) });
+    }
+    const body = JSON.parse(opts.body);
+    if (body.req_0?.method === 'GetSession') {
+      return Response.json({ code: 0, req_0: { code: 0, data: { session: { uid: 'fresh-u', sid: 'fresh-s' } } } });
+    }
+    if (body.req?.method === 'Login') {
+      loginCalls++;
+      if (body.comm.uid === 'stale-u') {
+        return Response.json({ code: 0, req: { code: 104401, data: {} } });
+      }
+      assert.equal(body.comm.uid, 'fresh-u');
+      return Response.json({ code: 0, req: { code: 0, data: { str_musicid: '55555', musickey: 'W_healed', loginType: 1 } } });
+    }
+    throw new Error('Unexpected URL ' + url);
+  };
+  const next = await refreshSession(prev, mockFetch, {
+    randomBytes: n => new Uint8Array(n).fill(2),
+    allowDeviceRebootstrap: true,
+  });
+  assert.equal(loginCalls, 2);
+  assert.equal(next.musickey, 'W_healed');
+  assert.equal(next.device.uid, 'fresh-u');
 });
 test('MoeJS compiles and runs device cryptography', {skip:!process.env.MOEJS_HOST_DIR},()=>{
   const dir=mkdtempSync(join(tmpdir(),'wechat-moejs-'));

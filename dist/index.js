@@ -11172,8 +11172,8 @@ function session(body) {
   const id = typeof data.musicid === "string" ? data.musicid : Number.isSafeInteger(data.musicid) ? String(data.musicid) : "";
   if (!/^\d+$/.test(id) || !/[1-9]/.test(id) || typeof data.musickey !== "string" || !data.musickey || /[;\s]/.test(data.musickey) || Number(data.loginType) !== 2) throw new Error("QQ login: invalid session");
   const result = { musicid: id, musickey: data.musickey, loginType: 2 };
-  for (const key of ["nick", "logo", "encryptUin", "openid", "refresh_token", "unionid", "refresh_key"]) if (typeof data[key] === "string" && data[key]) result[key] = data[key];
-  for (const key of ["musickeyCreateTime", "keyExpiresIn"]) {
+  for (const key of ["nick", "logo", "encryptUin", "openid", "access_token", "refresh_token", "unionid", "refresh_key"]) if (typeof data[key] === "string" && data[key]) result[key] = data[key];
+  for (const key of ["musickeyCreateTime", "keyExpiresIn", "expired_at"]) {
     const n = Number(data[key]);
     if (Number.isSafeInteger(n) && n > 0) result[key] = n;
   }
@@ -11420,18 +11420,27 @@ function checked(body, name) {
   if (!body[name].data) throw new Error("QQ Music rejected or malformed login response");
   return body[name].data;
 }
-function session2(data, d) {
-  const id = data.str_musicid || data.musicid, type = data.loginType || 1;
+function session2(data, d, expectedType = 1) {
+  const id = expectedType === 1 ? data.str_musicid || data.musicid : data.musicid || data.str_musicid;
+  const rawType = Number(data.loginType);
+  const type = expectedType === 1 ? rawType || 1 : rawType;
   if (typeof id !== "string" && !(typeof id === "number" && Number.isSafeInteger(id)) || !/^[0-9]+$/.test(String(id)) || !/[1-9]/.test(String(id))) throw new Error("Invalid music ID");
-  if (typeof data.musickey !== "string" || !data.musickey || /[;\s]/.test(data.musickey) || Number(type) !== 1) throw new Error("Invalid WeChat credential");
+  if (typeof data.musickey !== "string" || !data.musickey || /[;\s]/.test(data.musickey) || type !== expectedType) {
+    throw new Error(expectedType === 1 ? "Invalid WeChat credential" : "Invalid QQ credential");
+  }
   const created = Number(data.musickeyCreateTime) || 0, expires = Number(data.keyExpiresIn) || 0;
-  if (created > 0 && expires > 0 && Date.now() / 1e3 >= created + expires) throw new Error("Expired WeChat credential");
-  const result = { musicid: String(id), musickey: data.musickey, loginType: 1, device: d };
-  for (const k of ["openid", "refresh_token", "unionid", "refresh_key", "nick", "logo", "encryptUin"]) if (data[k] !== void 0) result[k] = data[k];
-  for (const k of ["musickeyCreateTime", "keyExpiresIn"]) {
+  if (created > 0 && expires > 0 && Date.now() / 1e3 >= created + expires) {
+    throw new Error(expectedType === 1 ? "Expired WeChat credential" : "Expired QQ credential");
+  }
+  const result = { musicid: String(id), musickey: data.musickey, loginType: expectedType, ...d ? { device: d } : {} };
+  const stringKeys = expectedType === 2 ? ["openid", "access_token", "refresh_token", "unionid", "refresh_key", "nick", "logo", "encryptUin"] : ["openid", "refresh_token", "unionid", "refresh_key", "nick", "logo", "encryptUin"];
+  for (const k of stringKeys) if (typeof data[k] === "string" && data[k]) result[k] = data[k];
+  const numberKeys = expectedType === 2 ? ["musickeyCreateTime", "keyExpiresIn", "expired_at"] : ["musickeyCreateTime", "keyExpiresIn"];
+  for (const k of numberKeys) {
     const n = Number(data[k]);
     if (Number.isSafeInteger(n) && n > 0) result[k] = n;
   }
+  if (result.keyExpiresIn && !result.musickeyCreateTime) result.musickeyCreateTime = Math.floor(Date.now() / 1e3);
   return result;
 }
 async function request(fetch2, url, options = {}) {
@@ -11442,33 +11451,46 @@ async function request(fetch2, url, options = {}) {
 function query2(p) {
   return Object.keys(p).map((k) => encodeURIComponent(k) + "=" + encodeURIComponent(p[k])).join("&");
 }
-async function wechatSignIn(deps) {
-  if (!deps || ["fetch", "prompt", "sleep", "decodeQR"].some((k) => typeof deps[k] !== "function")) throw new Error("Missing WeChat login dependency");
+async function bootstrapDevice(deps) {
+  if (!deps || typeof deps.fetch !== "function") throw new Error("Missing device bootstrap fetch dependency");
   const random = secureRandom(deps), d = device(random), fetch2 = deps.fetch;
   let now = /* @__PURE__ */ new Date();
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const env = envelope(d, random, now), res2 = await request(fetch2, "https://api.tencentmusic.com/tme/trpc/proxy", { method: "POST", headers: env.headers, body: env.body });
-    const outer = object(await res2.json()), inner = object(outer && outer.data), data = object(inner && inner.data);
-    if (data && data.q16 && data.q36) {
-      d.qimei = String(data.q16);
-      d.qimei36 = String(data.q36);
-      break;
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const env = envelope(d, random, now);
+      const res2 = await request(fetch2, "https://api.tencentmusic.com/tme/trpc/proxy", { method: "POST", headers: env.headers, body: env.body });
+      const outer = object(await res2.json()), inner = object(outer && outer.data), data = object(inner && inner.data);
+      if (data && data.q16 && data.q36) {
+        d.qimei = String(data.q16);
+        d.qimei36 = String(data.q36);
+        break;
+      }
+      const date = res2.headers && res2.headers.get && Date.parse(res2.headers.get("date"));
+      if (!attempt && Number.isFinite(date) && Math.abs(now.getTime() - date) > 6e4) {
+        now = new Date(date);
+        continue;
+      }
+      throw new Error("Device bootstrap did not return QIMEI");
     }
-    const date = res2.headers && res2.headers.get && Date.parse(res2.headers.get("date"));
-    if (!attempt && Number.isFinite(date) && Math.abs(now.getTime() - date) > 6e4) {
-      now = new Date(date);
-      continue;
-    }
-    throw new Error("Device bootstrap did not return QIMEI");
+    const headers = { "Content-Type": "application/json", "User-Agent": "QQMusic 14090008(android 10)", Referer: "https://y.qq.com/" };
+    const res = await request(fetch2, MUSIC, { method: "POST", headers, body: JSON.stringify({ comm: comm(d), req_0: { module: "music.getSession.session", method: "GetSession", param: { uid: "", vkey: 0, caller: 0 } } }) });
+    const ds = checked(await res.json(), "req_0").session;
+    if (!ds || ds.uid == null || ds.sid == null || !String(ds.uid) || !String(ds.sid)) throw new Error("Missing device session");
+    d.uid = String(ds.uid);
+    d.sid = String(ds.sid);
+    return d;
+  } catch (err) {
+    if (err && typeof err === "object") err.isBootstrapError = true;
+    throw err;
   }
+}
+async function wechatSignIn(deps) {
+  if (!deps || ["fetch", "prompt", "sleep", "decodeQR"].some((k) => typeof deps[k] !== "function")) throw new Error("Missing WeChat login dependency");
+  const fetch2 = deps.fetch;
+  const d = await bootstrapDevice(deps);
   const headers = { "Content-Type": "application/json", "User-Agent": "QQMusic 14090008(android 10)", Referer: "https://y.qq.com/" };
-  let res = await request(fetch2, MUSIC, { method: "POST", headers, body: JSON.stringify({ comm: comm(d), req_0: { module: "music.getSession.session", method: "GetSession", param: { uid: "", vkey: 0, caller: 0 } } }) });
-  const ds = checked(await res.json(), "req_0").session;
-  if (!ds || ds.uid == null || ds.sid == null || !String(ds.uid) || !String(ds.sid)) throw new Error("Missing device session");
-  d.uid = String(ds.uid);
-  d.sid = String(ds.sid);
   const pageURL = CONNECT + "?" + query2({ appid: APP, redirect_uri: "https://y.qq.com/portal/wx_redirect.html?login_type=2&surl=https://y.qq.com/", response_type: "code", scope: "snsapi_login", state: "STATE", href: "https://y.qq.com/mediastyle/music_v17/src/css/popup_wechat.css#wechat_redirect" });
-  res = await request(fetch2, pageURL, { headers: { "User-Agent": "Mozilla/5.0" } });
+  let res = await request(fetch2, pageURL, { headers: { "User-Agent": "Mozilla/5.0" } });
   const page = await res.text(), match = /(?:uuid=|\/connect\/qrcode\/)([A-Za-z0-9_-]+)/.exec(page);
   if (!match) throw new Error("Missing WeChat QR identifier");
   const uuid = match[1];
@@ -11491,19 +11513,94 @@ async function wechatSignIn(deps) {
     } else if (status2[1] === "405") {
       if (!status2[2]) throw new Error("Missing WeChat authorization code");
       res = await request(fetch2, MUSIC, { method: "POST", headers, body: JSON.stringify({ comm: { ...comm(d), tmeLoginType: 1 }, req: { module: "music.login.LoginServer", method: "Login", param: { code: status2[2], strAppid: APP } } }) });
-      return session2(checked(await res.json(), "req"), d);
+      return session2(checked(await res.json(), "req"), d, 1);
     } else if (status2[1] !== "404" && status2[1] !== "408") throw new Error("Unknown WeChat QR status: " + status2[1]);
     await deps.sleep(1e3);
   }
   throw new Error("WeChat QR expired");
 }
-async function refreshWechatSession(previous, fetch2) {
-  if (!previous.device || !previous.refresh_key && !previous.refresh_token) throw new Error("WeChat session cannot be refreshed");
-  const data = { openid: previous.openid || "", refresh_token: previous.refresh_token || "", str_musicid: previous.musicid, musickey: previous.musickey, unionid: previous.unionid || "", refresh_key: previous.refresh_key || "", loginMode: 2 };
-  const response = await request(fetch2, MUSIC, { method: "POST", headers: { "Content-Type": "application/json", "User-Agent": "QQMusic 14090008(android 10)", Referer: "https://y.qq.com/", Cookie: `uin=${previous.musicid}; qqmusic_uin=${previous.musicid}; qm_keyst=${previous.musickey}; qqmusic_key=${previous.musickey}` }, body: JSON.stringify({ comm: { ...comm(previous.device), qq: previous.musicid, authst: previous.musickey, tmeLoginType: 1 }, req: { module: "music.login.LoginServer", method: "Login", param: data } }) });
-  const next = session2(checked(await response.json(), "req"), previous.device);
-  for (const key of ["openid", "refresh_token", "unionid", "refresh_key", "nick", "logo", "encryptUin"]) if (!next[key] && previous[key]) next[key] = previous[key];
-  return next;
+function isLoginRejection(err) {
+  return Boolean(err && !err.isBootstrapError && err.qqGlobalCode === 0 && [1e3, 104400, 104401].includes(err.qqCode));
+}
+async function resolveRandomBytes(deps) {
+  if (typeof deps?.randomBytes === "function") return deps.randomBytes;
+  if (typeof deps?.getRandomBytes === "function") return deps.getRandomBytes();
+  return void 0;
+}
+async function refreshSession(previous, fetch2, deps = {}) {
+  const loginType = Number(previous?.loginType);
+  if (!previous || ![1, 2].includes(loginType) || !previous.refresh_key && !previous.refresh_token) {
+    throw new Error("Session cannot be refreshed");
+  }
+  const id = String(previous.musicid || "");
+  if (!/^[0-9]+$/.test(id) || !/[1-9]/.test(id) || typeof previous.musickey !== "string" || !previous.musickey) {
+    throw new Error("Invalid music ID");
+  }
+  const data = {
+    openid: previous.openid || "",
+    refresh_token: previous.refresh_token || "",
+    musickey: previous.musickey,
+    refresh_key: previous.refresh_key || "",
+    loginMode: 2
+  };
+  if (loginType === 2) {
+    const numericId = Number(id);
+    if (!Number.isSafeInteger(numericId) || numericId <= 0) throw new Error("Invalid music ID");
+    const expiredAt = Number(previous.expired_at);
+    data.musicid = numericId;
+    data.access_token = previous.access_token || "";
+    data.expired_in = Number.isSafeInteger(expiredAt) && expiredAt > 0 ? expiredAt : 0;
+  } else {
+    data.str_musicid = id;
+    data.unionid = previous.unionid || "";
+  }
+  const sendWithDevice = async (d2) => {
+    const response = await request(fetch2, MUSIC, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "User-Agent": "QQMusic 14090008(android 10)",
+        Referer: "https://y.qq.com/",
+        Cookie: `uin=${id}; qqmusic_uin=${id}; qm_keyst=${previous.musickey}; qqmusic_key=${previous.musickey}`
+      },
+      body: JSON.stringify({
+        comm: { ...comm(d2), qq: id, authst: previous.musickey, tmeLoginType: loginType },
+        req: { module: "music.login.LoginServer", method: "Login", param: data }
+      })
+    });
+    const next = session2(checked(await response.json(), "req"), d2, loginType);
+    if (next.musicid !== id) throw new Error("Refreshed session account mismatch");
+    for (const key of ["openid", "refresh_token", "unionid", "refresh_key", "nick", "logo", "encryptUin"]) {
+      if (!next[key] && previous[key]) next[key] = previous[key];
+    }
+    if (loginType === 2) {
+      if (!next.access_token && previous.access_token) next.access_token = previous.access_token;
+      if (!next.expired_at && next.access_token === previous.access_token && previous.expired_at) next.expired_at = previous.expired_at;
+    }
+    return next;
+  };
+  let d = previous.device;
+  let bootstrapped = false;
+  if (!d) {
+    const randomBytes = await resolveRandomBytes(deps);
+    d = await bootstrapDevice({ fetch: fetch2, randomBytes });
+    bootstrapped = true;
+  }
+  try {
+    return await sendWithDevice(d);
+  } catch (err) {
+    if (!bootstrapped && deps?.allowDeviceRebootstrap && isLoginRejection(err)) {
+      let freshDevice;
+      try {
+        const randomBytes = await resolveRandomBytes(deps);
+        freshDevice = await bootstrapDevice({ fetch: fetch2, randomBytes });
+      } catch {
+        throw err;
+      }
+      return sendWithDevice(freshDevice);
+    }
+    throw err;
+  }
 }
 
 // qr.js
@@ -15380,7 +15477,7 @@ function createBrowse({
   getRecentTracks,
   qqReadSession: qqReadSession2 = () => null,
   activeSession = null,
-  refreshSession = null,
+  refreshSession: refreshSession2 = null,
   knownTrack: knownTrack2 = () => null,
   storage = null,
   enableHotComments = false,
@@ -16409,10 +16506,10 @@ function createBrowse({
     try {
       return await send(s);
     } catch (err) {
-      if (err.fromInnerData && err.qqGlobalCode === 0 && [1e3, 104400, 104401].includes(err.qqCode) && typeof refreshSession === "function") {
+      if (err.fromInnerData && err.qqGlobalCode === 0 && [1e3, 104400, 104401].includes(err.qqCode) && typeof refreshSession2 === "function") {
         let refreshed = null;
         try {
-          refreshed = await refreshSession(s);
+          refreshed = await refreshSession2(s);
         } catch {
         }
         if (refreshed) return send(refreshed);
@@ -16838,9 +16935,9 @@ function createBrowse({
         return await send(s);
       } catch (err) {
         if (err.qqGlobalCode === 0 && [1e3, 104400, 104401].includes(err.qqCode)) {
-          if (typeof refreshSession === "function") {
+          if (typeof refreshSession2 === "function") {
             try {
-              const refreshed = await refreshSession(s);
+              const refreshed = await refreshSession2(s);
               if (refreshed) return await send(refreshed);
             } catch {
             }
@@ -16983,10 +17080,10 @@ function createBrowse({
     try {
       await send(s);
     } catch (err) {
-      if (err.qqGlobalCode === 0 && [1e3, 104400, 104401].includes(err.qqCode) && typeof refreshSession === "function") {
+      if (err.qqGlobalCode === 0 && [1e3, 104400, 104401].includes(err.qqCode) && typeof refreshSession2 === "function") {
         let refreshed = null;
         try {
-          refreshed = await refreshSession(s);
+          refreshed = await refreshSession2(s);
         } catch {
         }
         if (refreshed) {
@@ -17036,7 +17133,10 @@ var QRC_MEMO_LIMIT = 32;
 var SUGGEST_TTL_MS = 30 * 1e3;
 var SUGGEST_CACHE_LIMIT = 64;
 var qqAuthStorageKey = "qqmusic.auth.v1";
+var qqProfileStorageKey = "qqmusic.profile.v1";
 var qqRecentStorageKey = "qqmusic.recent.v1";
+var AUTH_FETCH_TIMEOUT_MS = 10 * 1e3;
+var ACCOUNT_RETRY_DELAY_MS = 250;
 var RECENT_TRACK_LIMIT = 50;
 var trackSnapshotCache = /* @__PURE__ */ new Map();
 var TRACK_SNAPSHOT_LIMIT = 200;
@@ -17073,18 +17173,38 @@ function translate(text) {
   return typeof host?.t === "function" ? host.t(text) : text;
 }
 function isCredentialRejection(error) {
-  return Boolean(error && error.qqGlobalCode === 0 && [1e3, 104400, 104401].includes(error.qqCode));
+  return Boolean(error && !error.isBootstrapError && error.qqGlobalCode === 0 && [1e3, 104400, 104401].includes(error.qqCode));
 }
-function canRefreshWechat(session3) {
-  return Boolean(session3 && session3.loginType === 1 && (session3.refresh_key || session3.refresh_token) && session3.device);
+function canRefreshSession(session3) {
+  return Boolean(
+    session3 && (session3.loginType === 1 || session3.loginType === 2) && (session3.refresh_key || session3.refresh_token)
+  );
 }
 function isLocallyExpired(session3) {
   if (!session3) return false;
   const created = Number(session3.musickeyCreateTime);
   const expires = Number(session3.keyExpiresIn);
-  return Boolean(
-    Number.isFinite(created) && created > 0 && Number.isFinite(expires) && expires > 0 && Date.now() / 1e3 >= created + expires - 60
-  );
+  if (!Number.isFinite(created) || created <= 0 || !Number.isFinite(expires) || expires <= 0) return false;
+  const lead = Math.min(3600, Math.max(Math.min(60, Math.floor(expires / 2)), Math.floor(expires / 10)));
+  return Date.now() / 1e3 >= created + expires - lead;
+}
+async function fetchWithTimeout2(url, options = {}, timeoutMs = AUTH_FETCH_TIMEOUT_MS) {
+  if (options?.signal || typeof AbortController !== "function" || !timeoutMs) {
+    return fetch(url, options);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function getDeviceRandomBytes() {
+  if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === "function") {
+    return (n) => globalThis.crypto.getRandomValues(new Uint8Array(n));
+  }
+  return wechatRandom((url, opts) => fetchWithTimeout2(url, opts), (text) => host.crypto.md5(text));
 }
 function qqAuthError(message, code) {
   const error = new Error(message);
@@ -17115,7 +17235,7 @@ function qqAuthContext(session3 = qqReadSession()) {
   };
 }
 async function refreshStoredSession(prior) {
-  if (!canRefreshWechat(prior)) return null;
+  if (!canRefreshSession(prior)) return null;
   const latest = qqReadSession();
   if (!latest || latest.musicid !== prior.musicid) return null;
   if (latest.musickey !== prior.musickey) return latest;
@@ -17124,7 +17244,10 @@ async function refreshStoredSession(prior) {
   }
   const entry = { musicid: prior.musicid, musickey: prior.musickey, promise: null };
   entry.promise = (async () => {
-    const next = await refreshWechatSession(prior, fetch);
+    const next = await refreshSession(prior, (url, opts) => fetchWithTimeout2(url, opts), {
+      getRandomBytes: getDeviceRandomBytes,
+      allowDeviceRebootstrap: true
+    });
     const current = qqReadSession();
     if (current && current.musicid === prior.musicid && current.musickey === prior.musickey) {
       host.storage.set(qqAuthStorageKey, next);
@@ -17140,7 +17263,7 @@ async function refreshStoredSession(prior) {
 async function activeStoredSession() {
   const s = qqReadSession();
   if (!s) return null;
-  if (isLocallyExpired(s) && canRefreshWechat(s)) {
+  if (isLocallyExpired(s) && canRefreshSession(s)) {
     try {
       const refreshed = await refreshStoredSession(s);
       if (refreshed) return refreshed;
@@ -17149,7 +17272,7 @@ async function activeStoredSession() {
   }
   return s;
 }
-async function rpcRaw(module, method, param, comm2, extraHeaders = {}, extraReq = null, onExtra = null) {
+async function rpcRaw(module, method, param, comm2, extraHeaders = {}, extraReq = null, onExtra = null, timeoutMs = 0) {
   const reqHeaders = {
     ...baseHeaders,
     "User-Agent": extraHeaders["User-Agent"] || WEB_UA,
@@ -17158,11 +17281,11 @@ async function rpcRaw(module, method, param, comm2, extraHeaders = {}, extraReq 
   if (reqHeaders.Cookie === void 0 || reqHeaders.Cookie === "") delete reqHeaders.Cookie;
   const payload = { comm: comm2, req_0: { module, method, param } };
   if (extraReq) payload.req_1 = extraReq;
-  const response = await fetch(API, {
+  const response = await fetchWithTimeout2(API, {
     method: "POST",
     headers: reqHeaders,
     body: JSON.stringify(payload)
-  });
+  }, timeoutMs);
   if (!response.ok) throw qqAuthError(`QQ Music HTTP ${response.status}`);
   const body = await response.json();
   if (!body || typeof body.code !== "number" || !body.req_0 || typeof body.req_0.code !== "number") {
@@ -17246,7 +17369,7 @@ async function rpc(module, method, param, comm2, extraReq = null, onExtra = null
   try {
     return await send(session3);
   } catch (error) {
-    if (useAuth && session3 && isCredentialRejection(error) && canRefreshWechat(session3)) {
+    if (useAuth && session3 && isCredentialRejection(error) && canRefreshSession(session3)) {
       try {
         const refreshed = await refreshStoredSession(session3);
         if (refreshed) return await send(refreshed);
@@ -17256,7 +17379,7 @@ async function rpc(module, method, param, comm2, extraReq = null, onExtra = null
     throw error;
   }
 }
-async function qqAuthRpc(module, method, param, explicitSession, { allowRefresh } = {}) {
+async function qqAuthRpc(module, method, param, explicitSession, { allowRefresh, timeoutMs } = {}) {
   const usingStored = explicitSession === void 0;
   let session3 = usingStored ? await activeStoredSession() : explicitSession;
   const stored = usingStored ? session3 : qqReadSession();
@@ -17264,7 +17387,7 @@ async function qqAuthRpc(module, method, param, explicitSession, { allowRefresh 
   if (!usingStored && allowRefresh !== false && sameStoredAccount) {
     if (stored.musickey !== session3.musickey) {
       session3 = stored;
-    } else if (isLocallyExpired(stored) && canRefreshWechat(stored)) {
+    } else if (isLocallyExpired(stored) && canRefreshSession(stored)) {
       try {
         const refreshed = await refreshStoredSession(stored);
         if (refreshed) session3 = refreshed;
@@ -17276,12 +17399,12 @@ async function qqAuthRpc(module, method, param, explicitSession, { allowRefresh 
   const send = (s) => {
     const auth = qqAuthContext(s);
     if (!auth) throw qqAuthError("Sign in to QQ Music", "signIn");
-    return rpcRaw(module, method, param, auth.comm, { "User-Agent": MOBILE_UA, Cookie: auth.cookie });
+    return rpcRaw(module, method, param, auth.comm, { "User-Agent": MOBILE_UA, Cookie: auth.cookie }, null, null, timeoutMs);
   };
   try {
     return await send(session3);
   } catch (error) {
-    if (canRetryStored && session3 && isCredentialRejection(error) && canRefreshWechat(session3)) {
+    if (canRetryStored && session3 && isCredentialRejection(error) && canRefreshSession(session3)) {
       try {
         const refreshed = await refreshStoredSession(session3);
         if (refreshed) return await send(refreshed);
@@ -17328,7 +17451,7 @@ async function cgi(path, params) {
   try {
     return await send(session3);
   } catch (error) {
-    if (session3 && isCredentialRejection(error) && canRefreshWechat(session3)) {
+    if (session3 && isCredentialRejection(error) && canRefreshSession(session3)) {
       try {
         const refreshed = await refreshStoredSession(session3);
         if (refreshed) return await send(refreshed);
@@ -17910,8 +18033,55 @@ async function stationNext({ id }) {
   }
   fail("unavailable", "Unknown station");
 }
-async function qqAccountFor(session3) {
-  const data = await qqAuthRpc("music.UserInfo.userInfoServer", "GetLoginUserInfo", {}, session3, { allowRefresh: false });
+function saveCachedProfile(profile) {
+  if (!profile?.id) return;
+  lastAccountProfile = profile;
+  try {
+    host.storage.set(qqProfileStorageKey, profile);
+  } catch {
+  }
+}
+function cachedProfileFor(session3) {
+  if (!session3) return null;
+  if (lastAccountProfile && lastAccountProfile.id === session3.musicid) return lastAccountProfile;
+  try {
+    const saved = host.storage.get(qqProfileStorageKey);
+    if (saved && saved.id === session3.musicid && typeof saved.name === "string" && saved.name) {
+      const profile = {
+        id: session3.musicid,
+        name: saved.name,
+        imageUrl: upgradeCover(saved.imageUrl || ""),
+        page: "me"
+      };
+      lastAccountProfile = profile;
+      return profile;
+    }
+  } catch {
+  }
+  return {
+    id: session3.musicid,
+    name: session3.nick || session3.musicid,
+    imageUrl: upgradeCover(session3.logo || ""),
+    page: "me"
+  };
+}
+function clearStoredSessionIfMatching(rejected) {
+  const current = qqReadSession();
+  if (current && current.musicid === rejected.musicid && current.musickey === rejected.musickey) {
+    host.storage.remove(qqAuthStorageKey);
+    try {
+      host.storage.remove(qqProfileStorageKey);
+    } catch {
+    }
+    lastAccountProfile = null;
+    clearMediaCaches2();
+  }
+}
+async function qqAccountFor(session3, { persistProfile = true } = {}) {
+  const data = await qqAuthRpc("music.UserInfo.userInfoServer", "GetLoginUserInfo", {}, session3, {
+    allowRefresh: false,
+    timeoutMs: AUTH_FETCH_TIMEOUT_MS
+  });
   if (!data.info || typeof data.info !== "object") throw qqAuthError("QQ Music returned no account information");
   const info = data.info;
   const profile = {
@@ -17920,17 +18090,30 @@ async function qqAccountFor(session3) {
     imageUrl: upgradeCover(info.headurl || info.logo || info.avatarUrl || info.avatar || ""),
     page: "me"
   };
-  const current = qqReadSession();
-  if (current && current.musicid === session3.musicid) lastAccountProfile = profile;
+  if (persistProfile) {
+    const current = qqReadSession();
+    if (current && current.musicid === session3.musicid) saveCachedProfile(profile);
+  }
   return profile;
+}
+async function qqAccountWithTransientRetry(session3) {
+  try {
+    return await qqAccountFor(session3);
+  } catch (error) {
+    if (isCredentialRejection(error)) throw error;
+    await new Promise((resolve) => setTimeout(resolve, ACCOUNT_RETRY_DELAY_MS));
+    const latest = qqReadSession();
+    if (!latest || latest.musicid !== session3.musicid) throw error;
+    return qqAccountFor(latest);
+  }
 }
 async function qqFinishSignIn(value) {
   const session3 = qqSession(value);
   if (!session3) throw qqAuthError("QQ Music login returned an invalid credential");
-  const profile = await qqAccountFor(session3);
+  const profile = await qqAccountFor(session3, { persistProfile: false });
   const prev = qqReadSession();
   host.storage.set(qqAuthStorageKey, session3);
-  lastAccountProfile = profile;
+  saveCachedProfile(profile);
   if (!prev || prev.musicid !== session3.musicid) clearMediaCaches2();
   return profile;
 }
@@ -17955,30 +18138,46 @@ async function signIn() {
 async function account() {
   const initial = qqReadSession();
   if (!initial) return null;
+  let active = initial;
+  let alreadyRefreshed = false;
+  if (isLocallyExpired(initial) && canRefreshSession(initial)) {
+    try {
+      const refreshed = await refreshStoredSession(initial);
+      if (!refreshed) return null;
+      active = refreshed;
+      alreadyRefreshed = true;
+    } catch (refreshError) {
+      if (isCredentialRejection(refreshError)) {
+        alreadyRefreshed = true;
+      } else {
+        const current = qqReadSession();
+        return current ? cachedProfileFor(current) : null;
+      }
+    }
+  }
   try {
-    return await qqAccountFor(initial);
+    return await qqAccountWithTransientRetry(active);
   } catch (error) {
     if (isCredentialRejection(error)) {
-      let rejected = initial;
-      if (canRefreshWechat(initial)) {
+      let rejected = active;
+      if (!alreadyRefreshed && canRefreshSession(active)) {
         try {
-          const refreshed = await refreshStoredSession(initial);
+          const refreshed = await refreshStoredSession(active);
           if (!refreshed) return null;
           rejected = refreshed;
-          return await qqAccountFor(refreshed);
+          return await qqAccountWithTransientRetry(refreshed);
         } catch (refreshError) {
-          if (!isCredentialRejection(refreshError)) throw refreshError;
+          if (!isCredentialRejection(refreshError)) {
+            const current2 = qqReadSession();
+            return current2 ? cachedProfileFor(current2) : null;
+          }
         }
       }
-      const current = qqReadSession();
-      if (current && current.musicid === rejected.musicid && current.musickey === rejected.musickey) {
-        host.storage.remove(qqAuthStorageKey);
-        lastAccountProfile = null;
-        clearMediaCaches2();
-      }
+      clearStoredSessionIfMatching(rejected);
       return null;
     }
-    throw error;
+    const current = qqReadSession();
+    return current ? cachedProfileFor(current) : null;
   }
 }
 function clearMediaCaches2() {
@@ -17995,6 +18194,10 @@ function clearMediaCaches2() {
 }
 function signOut() {
   host.storage.remove(qqAuthStorageKey);
+  try {
+    host.storage.remove(qqProfileStorageKey);
+  } catch {
+  }
   try {
     host.storage.remove(qqRecentStorageKey);
   } catch {
@@ -18120,7 +18323,7 @@ async function home() {
   return { title: translate("QQ Music"), sections };
 }
 async function browse(args) {
-  return qqBrowse.browse(args, lastAccountProfile);
+  return qqBrowse.browse(args, lastAccountProfile || cachedProfileFor(qqReadSession()));
 }
 var comments = qqBrowse.comments;
 var likeComment = qqBrowse.likeComment;
@@ -18148,7 +18351,7 @@ async function recent() {
     try {
       data = await fetchCloud(session3);
     } catch (error) {
-      if (isCredentialRejection(error) && canRefreshWechat(session3)) {
+      if (isCredentialRejection(error) && canRefreshSession(session3)) {
         const refreshed = await refreshStoredSession(session3).catch(() => null);
         if (refreshed) data = await fetchCloud(refreshed);
         else throw error;
@@ -18213,7 +18416,7 @@ async function played({ id }) {
     try {
       return await invoke(session3);
     } catch (error) {
-      if (isCredentialRejection(error) && canRefreshWechat(session3)) {
+      if (isCredentialRejection(error) && canRefreshSession(session3)) {
         const refreshed = await refreshStoredSession(session3).catch(() => null);
         if (refreshed) return invoke(refreshed);
       }

@@ -99,3 +99,31 @@ test("rejects bad session responses and bounds polling", async () => {
   await assert.rejects(qqSignIn(f.deps), /expired/);
   assert.equal(f.sleeps.length, 59);
 });
+
+test("QR login retains access_token and expired_at for QQ session renewal", async () => {
+  const f = fixture({
+    result: {
+      code: 0,
+      req: {
+        code: 0,
+        data: {
+          musicid: 12345,
+          musickey: "Q_H_L_test",
+          loginType: 2,
+          openid: "open1",
+          access_token: "acc1",
+          expired_at: "1899999999",
+          refresh_token: "ref1",
+          unionid: "uni1",
+          musickeyCreateTime: Math.floor(Date.now() / 1000),
+          keyExpiresIn: 259200,
+        },
+      },
+    },
+  });
+  const s = await qqSignIn(f.deps);
+  assert.equal(s.access_token, "acc1");
+  assert.equal(s.expired_at, 1899999999);
+  assert.equal(s.refresh_token, "ref1");
+  assert.equal(s.openid, "open1");
+});

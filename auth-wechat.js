@@ -37,28 +37,187 @@ function envelope(d,random,now){
 }
 function object(value){try{return typeof value==='string'?JSON.parse(value):value;}catch{throw new Error('Malformed QIMEI response');}}
 function checked(body,name){if(!body||typeof body.code!=='number'||!body[name]||typeof body[name].code!=='number')throw new Error('QQ Music rejected or malformed login response');const code=body[name].code||body[name].subcode||0;if(body.code!==0||code!==0){const err=new Error('QQ Music rejected or malformed login response: '+body.code+'/'+code);err.qqGlobalCode=body.code;err.qqCode=code;throw err;}if(!body[name].data)throw new Error('QQ Music rejected or malformed login response');return body[name].data;}
-function session(data,d){const id=data.str_musicid||data.musicid,type=data.loginType||1;if((typeof id!=='string'&&!(typeof id==='number'&&Number.isSafeInteger(id)))||!/^[0-9]+$/.test(String(id))||!/[1-9]/.test(String(id)))throw new Error('Invalid music ID');if(typeof data.musickey!=='string'||!data.musickey||/[;\s]/.test(data.musickey)||Number(type)!==1)throw new Error('Invalid WeChat credential');const created=Number(data.musickeyCreateTime)||0,expires=Number(data.keyExpiresIn)||0;if(created>0&&expires>0&&Date.now()/1000>=created+expires)throw new Error('Expired WeChat credential');const result={musicid:String(id),musickey:data.musickey,loginType:1,device:d};for(const k of ['openid','refresh_token','unionid','refresh_key','nick','logo','encryptUin'])if(data[k]!==undefined)result[k]=data[k];for(const k of ['musickeyCreateTime','keyExpiresIn']){const n=Number(data[k]);if(Number.isSafeInteger(n)&&n>0)result[k]=n;}return result;}
-async function request(fetch,url,options={}){const res=await fetch(url,options);if(!res||res.status<200||res.status>=300)throw new Error('WeChat login HTTP '+(res&&res.status));return res;}
-function query(p){return Object.keys(p).map(k=>encodeURIComponent(k)+'='+encodeURIComponent(p[k])).join('&');}
+function session(data, d, expectedType = 1) {
+  const id = expectedType === 1 ? (data.str_musicid || data.musicid) : (data.musicid || data.str_musicid);
+  const rawType = Number(data.loginType);
+  const type = expectedType === 1 ? (rawType || 1) : rawType;
+  if ((typeof id !== 'string' && !(typeof id === 'number' && Number.isSafeInteger(id))) || !/^[0-9]+$/.test(String(id)) || !/[1-9]/.test(String(id))) throw new Error('Invalid music ID');
+  if (typeof data.musickey !== 'string' || !data.musickey || /[;\s]/.test(data.musickey) || type !== expectedType) {
+    throw new Error(expectedType === 1 ? 'Invalid WeChat credential' : 'Invalid QQ credential');
+  }
+  const created = Number(data.musickeyCreateTime) || 0, expires = Number(data.keyExpiresIn) || 0;
+  if (created > 0 && expires > 0 && Date.now() / 1000 >= created + expires) {
+    throw new Error(expectedType === 1 ? 'Expired WeChat credential' : 'Expired QQ credential');
+  }
+  const result = { musicid: String(id), musickey: data.musickey, loginType: expectedType, ...(d ? { device: d } : {}) };
+  const stringKeys = expectedType === 2
+    ? ['openid', 'access_token', 'refresh_token', 'unionid', 'refresh_key', 'nick', 'logo', 'encryptUin']
+    : ['openid', 'refresh_token', 'unionid', 'refresh_key', 'nick', 'logo', 'encryptUin'];
+  for (const k of stringKeys) if (typeof data[k] === 'string' && data[k]) result[k] = data[k];
+  const numberKeys = expectedType === 2 ? ['musickeyCreateTime', 'keyExpiresIn', 'expired_at'] : ['musickeyCreateTime', 'keyExpiresIn'];
+  for (const k of numberKeys) { const n = Number(data[k]); if (Number.isSafeInteger(n) && n > 0) result[k] = n; }
+  if (result.keyExpiresIn && !result.musickeyCreateTime) result.musickeyCreateTime = Math.floor(Date.now() / 1000);
+  return result;
+}
+async function request(fetch, url, options = {}) { const res = await fetch(url, options); if (!res || res.status < 200 || res.status >= 300) throw new Error('WeChat login HTTP ' + (res && res.status)); return res; }
+function query(p) { return Object.keys(p).map(k => encodeURIComponent(k) + '=' + encodeURIComponent(p[k])).join('&'); }
 
-// fetch must retain the WeChat cookies across open.weixin.qq.com and its poll host.
-export async function wechatSignIn(deps){
-  if(!deps||['fetch','prompt','sleep','decodeQR'].some(k=>typeof deps[k]!=='function'))throw new Error('Missing WeChat login dependency');
-  const random=secureRandom(deps),d=device(random),fetch=deps.fetch;let now=new Date();
-  for(let attempt=0;attempt<2;attempt++){const env=envelope(d,random,now),res=await request(fetch,'https://api.tencentmusic.com/tme/trpc/proxy',{method:'POST',headers:env.headers,body:env.body});const outer=object(await res.json()),inner=object(outer&&outer.data),data=object(inner&&inner.data);if(data&&data.q16&&data.q36){d.qimei=String(data.q16);d.qimei36=String(data.q36);break;}const date=res.headers&&res.headers.get&&Date.parse(res.headers.get('date'));if(!attempt&&Number.isFinite(date)&&Math.abs(now.getTime()-date)>60000){now=new Date(date);continue;}throw new Error('Device bootstrap did not return QIMEI');}
-  const headers={'Content-Type':'application/json','User-Agent':'QQMusic 14090008(android 10)',Referer:'https://y.qq.com/'};
-  let res=await request(fetch,MUSIC,{method:'POST',headers,body:JSON.stringify({comm:comm(d),req_0:{module:'music.getSession.session',method:'GetSession',param:{uid:'',vkey:0,caller:0}}})});const ds=checked(await res.json(),'req_0').session;if(!ds||ds.uid==null||ds.sid==null||!String(ds.uid)||!String(ds.sid))throw new Error('Missing device session');d.uid=String(ds.uid);d.sid=String(ds.sid);
-  const pageURL=CONNECT+'?'+query({appid:APP,redirect_uri:'https://y.qq.com/portal/wx_redirect.html?login_type=2&surl=https://y.qq.com/',response_type:'code',scope:'snsapi_login',state:'STATE',href:'https://y.qq.com/mediastyle/music_v17/src/css/popup_wechat.css#wechat_redirect'});
-  res=await request(fetch,pageURL,{headers:{'User-Agent':'Mozilla/5.0'}});const page=await res.text(),match=/(?:uuid=|\/connect\/qrcode\/)([A-Za-z0-9_-]+)/.exec(page);if(!match)throw new Error('Missing WeChat QR identifier');const uuid=match[1];
-  res=await request(fetch,'https://open.weixin.qq.com/connect/qrcode/'+uuid,{headers:{'User-Agent':'Mozilla/5.0',Referer:CONNECT}});const qr=await deps.decodeQR(new Uint8Array(await res.arrayBuffer()));if(typeof qr!=='string'||!qr)throw new Error('Cannot decode WeChat QR image');await deps.prompt({qr,text:'请使用微信扫码登录'});
-  let scanned=false;const deadline=Date.now()+120000;while(Date.now()<deadline){const q={uuid,_:String(Date.now())};if(scanned)q.last='404';res=await request(fetch,'https://lp.open.weixin.qq.com/connect/l/qrconnect?'+query(q),{headers:{'User-Agent':'Mozilla/5.0',Referer:'https://open.weixin.qq.com/'}});const status=/window\.wx_errcode\s*=\s*(\d+)\s*;\s*window\.wx_code\s*=\s*'([^'\r\n]*)'/.exec(await res.text());if(!status)throw new Error('Malformed WeChat QR status');if(status[1]==='402'||status[1]==='403')throw new Error('WeChat QR expired or canceled');if(status[1]==='404'&&!scanned){scanned=true;await deps.prompt({qr,text:'请在微信上确认登录'});}else if(status[1]==='405'){if(!status[2])throw new Error('Missing WeChat authorization code');res=await request(fetch,MUSIC,{method:'POST',headers,body:JSON.stringify({comm:{...comm(d),tmeLoginType:1},req:{module:'music.login.LoginServer',method:'Login',param:{code:status[2],strAppid:APP}}})});return session(checked(await res.json(),'req'),d);}else if(status[1]!=='404'&&status[1]!=='408')throw new Error('Unknown WeChat QR status: '+status[1]);await deps.sleep(1000);}throw new Error('WeChat QR expired');
+export async function bootstrapDevice(deps) {
+  if (!deps || typeof deps.fetch !== 'function') throw new Error('Missing device bootstrap fetch dependency');
+  const random = secureRandom(deps), d = device(random), fetch = deps.fetch;
+  let now = new Date();
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const env = envelope(d, random, now);
+      const res = await request(fetch, 'https://api.tencentmusic.com/tme/trpc/proxy', { method: 'POST', headers: env.headers, body: env.body });
+      const outer = object(await res.json()), inner = object(outer && outer.data), data = object(inner && inner.data);
+      if (data && data.q16 && data.q36) { d.qimei = String(data.q16); d.qimei36 = String(data.q36); break; }
+      const date = res.headers && res.headers.get && Date.parse(res.headers.get('date'));
+      if (!attempt && Number.isFinite(date) && Math.abs(now.getTime() - date) > 60000) { now = new Date(date); continue; }
+      throw new Error('Device bootstrap did not return QIMEI');
+    }
+    const headers = { 'Content-Type': 'application/json', 'User-Agent': 'QQMusic 14090008(android 10)', Referer: 'https://y.qq.com/' };
+    const res = await request(fetch, MUSIC, { method: 'POST', headers, body: JSON.stringify({ comm: comm(d), req_0: { module: 'music.getSession.session', method: 'GetSession', param: { uid: '', vkey: 0, caller: 0 } } }) });
+    const ds = checked(await res.json(), 'req_0').session;
+    if (!ds || ds.uid == null || ds.sid == null || !String(ds.uid) || !String(ds.sid)) throw new Error('Missing device session');
+    d.uid = String(ds.uid);
+    d.sid = String(ds.sid);
+    return d;
+  } catch (err) {
+    if (err && typeof err === 'object') err.isBootstrapError = true;
+    throw err;
+  }
 }
 
-export async function refreshWechatSession(previous, fetch) {
-  if (!previous.device || (!previous.refresh_key && !previous.refresh_token)) throw new Error('WeChat session cannot be refreshed');
-  const data = { openid: previous.openid || '', refresh_token: previous.refresh_token || '', str_musicid: previous.musicid, musickey: previous.musickey, unionid: previous.unionid || '', refresh_key: previous.refresh_key || '', loginMode: 2 };
-  const response = await request(fetch, MUSIC, { method: 'POST', headers: { 'Content-Type': 'application/json', 'User-Agent': 'QQMusic 14090008(android 10)', Referer: 'https://y.qq.com/', Cookie: `uin=${previous.musicid}; qqmusic_uin=${previous.musicid}; qm_keyst=${previous.musickey}; qqmusic_key=${previous.musickey}` }, body: JSON.stringify({ comm: { ...comm(previous.device), qq: previous.musicid, authst: previous.musickey, tmeLoginType: 1 }, req: { module: 'music.login.LoginServer', method: 'Login', param: data } }) });
-  const next = session(checked(await response.json(), 'req'), previous.device);
-  for (const key of ['openid', 'refresh_token', 'unionid', 'refresh_key', 'nick', 'logo', 'encryptUin']) if (!next[key] && previous[key]) next[key] = previous[key];
-  return next;
+// fetch must retain the WeChat cookies across open.weixin.qq.com and its poll host.
+export async function wechatSignIn(deps) {
+  if (!deps || ['fetch', 'prompt', 'sleep', 'decodeQR'].some(k => typeof deps[k] !== 'function')) throw new Error('Missing WeChat login dependency');
+  const fetch = deps.fetch;
+  const d = await bootstrapDevice(deps);
+  const headers = { 'Content-Type': 'application/json', 'User-Agent': 'QQMusic 14090008(android 10)', Referer: 'https://y.qq.com/' };
+  const pageURL = CONNECT + '?' + query({ appid: APP, redirect_uri: 'https://y.qq.com/portal/wx_redirect.html?login_type=2&surl=https://y.qq.com/', response_type: 'code', scope: 'snsapi_login', state: 'STATE', href: 'https://y.qq.com/mediastyle/music_v17/src/css/popup_wechat.css#wechat_redirect' });
+  let res = await request(fetch, pageURL, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+  const page = await res.text(), match = /(?:uuid=|\/connect\/qrcode\/)([A-Za-z0-9_-]+)/.exec(page);
+  if (!match) throw new Error('Missing WeChat QR identifier');
+  const uuid = match[1];
+  res = await request(fetch, 'https://open.weixin.qq.com/connect/qrcode/' + uuid, { headers: { 'User-Agent': 'Mozilla/5.0', Referer: CONNECT } });
+  const qr = await deps.decodeQR(new Uint8Array(await res.arrayBuffer()));
+  if (typeof qr !== 'string' || !qr) throw new Error('Cannot decode WeChat QR image');
+  await deps.prompt({ qr, text: '请使用微信扫码登录' });
+  let scanned = false;
+  const deadline = Date.now() + 120000;
+  while (Date.now() < deadline) {
+    const q = { uuid, _: String(Date.now()) };
+    if (scanned) q.last = '404';
+    res = await request(fetch, 'https://lp.open.weixin.qq.com/connect/l/qrconnect?' + query(q), { headers: { 'User-Agent': 'Mozilla/5.0', Referer: 'https://open.weixin.qq.com/' } });
+    const status = /window\.wx_errcode\s*=\s*(\d+)\s*;\s*window\.wx_code\s*=\s*'([^'\r\n]*)'/.exec(await res.text());
+    if (!status) throw new Error('Malformed WeChat QR status');
+    if (status[1] === '402' || status[1] === '403') throw new Error('WeChat QR expired or canceled');
+    if (status[1] === '404' && !scanned) { scanned = true; await deps.prompt({ qr, text: '请在微信上确认登录' }); }
+    else if (status[1] === '405') {
+      if (!status[2]) throw new Error('Missing WeChat authorization code');
+      res = await request(fetch, MUSIC, { method: 'POST', headers, body: JSON.stringify({ comm: { ...comm(d), tmeLoginType: 1 }, req: { module: 'music.login.LoginServer', method: 'Login', param: { code: status[2], strAppid: APP } } }) });
+      return session(checked(await res.json(), 'req'), d, 1);
+    } else if (status[1] !== '404' && status[1] !== '408') throw new Error('Unknown WeChat QR status: ' + status[1]);
+    await deps.sleep(1000);
+  }
+  throw new Error('WeChat QR expired');
+}
+
+function isLoginRejection(err) {
+  return Boolean(err && !err.isBootstrapError && err.qqGlobalCode === 0 && [1000, 104400, 104401].includes(err.qqCode));
+}
+
+async function resolveRandomBytes(deps) {
+  if (typeof deps?.randomBytes === 'function') return deps.randomBytes;
+  if (typeof deps?.getRandomBytes === 'function') return deps.getRandomBytes();
+  return undefined;
+}
+
+export async function refreshSession(previous, fetch, deps = {}) {
+  const loginType = Number(previous?.loginType);
+  if (!previous || ![1, 2].includes(loginType) || (!previous.refresh_key && !previous.refresh_token)) {
+    throw new Error('Session cannot be refreshed');
+  }
+  const id = String(previous.musicid || '');
+  if (!/^[0-9]+$/.test(id) || !/[1-9]/.test(id) || typeof previous.musickey !== 'string' || !previous.musickey) {
+    throw new Error('Invalid music ID');
+  }
+  const data = {
+    openid: previous.openid || '',
+    refresh_token: previous.refresh_token || '',
+    musickey: previous.musickey,
+    refresh_key: previous.refresh_key || '',
+    loginMode: 2,
+  };
+  if (loginType === 2) {
+    const numericId = Number(id);
+    if (!Number.isSafeInteger(numericId) || numericId <= 0) throw new Error('Invalid music ID');
+    const expiredAt = Number(previous.expired_at);
+    data.musicid = numericId;
+    data.access_token = previous.access_token || '';
+    data.expired_in = Number.isSafeInteger(expiredAt) && expiredAt > 0 ? expiredAt : 0;
+  } else {
+    data.str_musicid = id;
+    data.unionid = previous.unionid || '';
+  }
+
+  const sendWithDevice = async d => {
+    const response = await request(fetch, MUSIC, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': 'QQMusic 14090008(android 10)',
+        Referer: 'https://y.qq.com/',
+        Cookie: `uin=${id}; qqmusic_uin=${id}; qm_keyst=${previous.musickey}; qqmusic_key=${previous.musickey}`,
+      },
+      body: JSON.stringify({
+        comm: { ...comm(d), qq: id, authst: previous.musickey, tmeLoginType: loginType },
+        req: { module: 'music.login.LoginServer', method: 'Login', param: data },
+      }),
+    });
+    const next = session(checked(await response.json(), 'req'), d, loginType);
+    if (next.musicid !== id) throw new Error('Refreshed session account mismatch');
+    for (const key of ['openid', 'refresh_token', 'unionid', 'refresh_key', 'nick', 'logo', 'encryptUin']) {
+      if (!next[key] && previous[key]) next[key] = previous[key];
+    }
+    if (loginType === 2) {
+      if (!next.access_token && previous.access_token) next.access_token = previous.access_token;
+      if (!next.expired_at && next.access_token === previous.access_token && previous.expired_at) next.expired_at = previous.expired_at;
+    }
+    return next;
+  };
+
+  let d = previous.device;
+  let bootstrapped = false;
+  if (!d) {
+    const randomBytes = await resolveRandomBytes(deps);
+    d = await bootstrapDevice({ fetch, randomBytes });
+    bootstrapped = true;
+  }
+
+  try {
+    return await sendWithDevice(d);
+  } catch (err) {
+    // A long-idle device session (uid/sid/qimei) can expire on QQ's side even while the
+    // account's refresh material is still valid; retry once with a freshly bootstrapped device.
+    if (!bootstrapped && deps?.allowDeviceRebootstrap && isLoginRejection(err)) {
+      let freshDevice;
+      try {
+        const randomBytes = await resolveRandomBytes(deps);
+        freshDevice = await bootstrapDevice({ fetch, randomBytes });
+      } catch {
+        throw err;
+      }
+      return sendWithDevice(freshDevice);
+    }
+    throw err;
+  }
+}
+
+export async function refreshWechatSession(previous, fetch, deps = {}) {
+  if (!previous?.device || (!previous.refresh_key && !previous.refresh_token)) {
+    throw new Error('WeChat session cannot be refreshed');
+  }
+  return refreshSession(previous, fetch, deps);
 }

@@ -1319,14 +1319,17 @@ test('account() clears revoked WeChat refresh tokens and never wipes a newly swi
   assert.equal(await plugin.account(), null);
   assert.equal(plugin.qqReadSession(), null);
 
-  // Transient refresh failure preserves the session instead of logging the user out.
-  storage.set('qqmusic.auth.v1', wechatDead);
+  // Transient refresh failure preserves the session and returns cached profile instead of
+  // throwing (so MyGo Music does not drop into a permanent signed-out state on startup).
+  storage.set('qqmusic.auth.v1', { ...wechatDead, nick: 'WeChat User' });
   respond = (_url, init) => {
     const body = JSON.parse(init.body);
     if (body.req?.method === 'Login') return jsonRes({}, 503);
     return jsonRes({ code: 0, req_0: { code: 104401, data: {} } });
   };
-  await assert.rejects(() => plugin.account(), /HTTP 503/);
+  const fallbackProfile = await plugin.account();
+  assert.equal(fallbackProfile?.id, '55555');
+  assert.equal(fallbackProfile?.name, 'WeChat User');
   assert.equal(plugin.qqReadSession()?.musickey, 'W_dead');
 
   // If user switches to Account B while Account A's account() check is in flight, Account B is preserved.
@@ -2004,4 +2007,179 @@ test('P1/P2/P3: Music Hall, New Songs, New Albums, Singers, Official Radios, Cha
 
   const recentPage = await plugin.browse({ page: 'recent' });
   assert.equal(recentPage.sections[0].tracks[0].id, 'REC_CLOUD1');
+});
+
+test('QQ loginType=2 renews automatically across restarts, deduplicates concurrent startup calls, and handles transient cold-start failures without losing login', async () => {
+  const pastSec = Math.floor(Date.now() / 1000) - 300000;
+  const legacyQQ = {
+    musicid: '123456',
+    musickey: 'Q_H_L_expired',
+    loginType: 2,
+    openid: 'op1',
+    refresh_token: 'rt1',
+    unionid: 'un1',
+    encryptUin: 'eu1',
+    musickeyCreateTime: pastSec,
+    keyExpiresIn: 259200,
+  };
+  storage.set('qqmusic.auth.v1', legacyQQ);
+  storage.set('qqmusic.profile.v1', { id: '123456', name: 'Cached Listener', imageUrl: 'https://example.com/pic.jpg', page: 'me' });
+
+  // 1. Concurrent cold-start account() + isLiked() on an expired QQ session without device:
+  //    bootstraps QIMEI + GetSession once, calls Login once with loginType=2, and persists device + new musickey.
+  let qimeiCalls = 0, loginCalls = 0, userInfoCalls = 0;
+  respond = (url, init) => {
+    if (url.includes('api.tencentmusic.com')) {
+      qimeiCalls++;
+      return jsonRes({ data: JSON.stringify({ data: { q16: 'q16_live', q36: 'q36_live' } }) });
+    }
+    const body = JSON.parse(init.body);
+    if (body.req_0?.method === 'GetSession') {
+      return jsonRes(envelope({ session: { uid: 'dev_u', sid: 'dev_s' } }));
+    }
+    if (body.req?.method === 'Login') {
+      loginCalls++;
+      assert.equal(body.comm.tmeLoginType, 2);
+      assert.strictEqual(body.req.param.musicid, 123456);
+      assert.equal(body.req.param.refresh_token, 'rt1');
+      assert.strictEqual(body.req.param.loginMode, 2);
+      return jsonRes({
+        code: 0,
+        req: {
+          code: 0,
+          data: {
+            musicid: 123456,
+            musickey: 'Q_H_L_renewed',
+            loginType: 2,
+            refresh_token: 'rt2',
+            musickeyCreateTime: Math.floor(Date.now() / 1000),
+            keyExpiresIn: 259200,
+          },
+        },
+      });
+    }
+    if (body.req_0?.method === 'GetLoginUserInfo') {
+      userInfoCalls++;
+      assert.equal(body.comm.authst, 'Q_H_L_renewed');
+      assert.equal(body.comm.uid, 'dev_u');
+      return jsonRes(envelope({ info: { nick: 'Live Listener', logo: 'http://y.gtimg.cn/music/photo_new/T001R300x300M000AV.jpg' } }));
+    }
+    if (body.req_0?.method === 'IsSongFanByMid') {
+      assert.equal(body.comm.authst, 'Q_H_L_renewed');
+      return jsonRes(envelope({ m_fan: { songA: true } }));
+    }
+    throw new Error(`Unexpected: ${url} ${init?.body}`);
+  };
+
+  const [acct, liked] = await Promise.all([plugin.account(), plugin.isLiked({ ids: ['songA'] })]);
+  assert.equal(acct.id, '123456');
+  assert.equal(acct.name, 'Live Listener');
+  assert.deepEqual(liked, { songA: true });
+  assert.equal(qimeiCalls, 1);
+  assert.equal(loginCalls, 1);
+  assert.equal(userInfoCalls, 1);
+  const stored = plugin.qqReadSession();
+  assert.equal(stored.musickey, 'Q_H_L_renewed');
+  assert.equal(stored.refresh_token, 'rt2');
+  assert.equal(stored.device?.uid, 'dev_u');
+  assert.equal(storage.get('qqmusic.profile.v1')?.name, 'Live Listener');
+
+  // 2. Subsequent refresh reuses persisted device without re-calling GetQimei.
+  storage.set('qqmusic.auth.v1', { ...stored, musickeyCreateTime: pastSec });
+  respond = (url, init) => {
+    if (url.includes('api.tencentmusic.com')) throw new Error('Should reuse cached device');
+    const body = JSON.parse(init.body);
+    if (body.req?.method === 'Login') {
+      loginCalls++;
+      return jsonRes({
+        code: 0,
+        req: {
+          code: 0,
+          data: {
+            musicid: 123456,
+            musickey: 'Q_H_L_renewed_2',
+            loginType: 2,
+            musickeyCreateTime: Math.floor(Date.now() / 1000),
+            keyExpiresIn: 259200,
+          },
+        },
+      });
+    }
+    if (body.req_0?.method === 'GetLoginUserInfo') {
+      assert.equal(body.comm.authst, 'Q_H_L_renewed_2');
+      return jsonRes(envelope({ info: { nick: 'Live Listener' } }));
+    }
+    throw new Error(`Unexpected: ${url}`);
+  };
+  assert.equal((await plugin.account()).name, 'Live Listener');
+  assert.equal(loginCalls, 2);
+  assert.equal(plugin.qqReadSession().musickey, 'Q_H_L_renewed_2');
+
+  // 3. Cold-start transient GetLoginUserInfo failure recovers automatically on retry.
+  let attempts = 0;
+  respond = (_url, init) => {
+    const body = JSON.parse(init.body);
+    assert.equal(body.req_0.method, 'GetLoginUserInfo');
+    attempts++;
+    if (attempts === 1) return jsonRes({}, 503);
+    return jsonRes(envelope({ info: { nick: 'Recovered After Blip' } }));
+  };
+  assert.equal((await plugin.account()).name, 'Recovered After Blip');
+  assert.equal(attempts, 2);
+
+  // 4. Persistent offline / 503 during cold start keeps stored session and returns persisted profile.
+  respond = () => { throw new Error('network down'); };
+  const offlineProfile = await plugin.account();
+  assert.equal(offlineProfile.id, '123456');
+  assert.equal(offlineProfile.name, 'Recovered After Blip');
+  assert.equal(plugin.qqReadSession().musickey, 'Q_H_L_renewed_2');
+
+  // 5. Clock-skew safeguard: locally expired session whose proactive Login refresh returns 104401
+  //    still verifies musickey against GetLoginUserInfo before wiping storage.
+  storage.set('qqmusic.auth.v1', { ...plugin.qqReadSession(), musickeyCreateTime: pastSec });
+  respond = (url, init) => {
+    if (url.includes('api.tencentmusic.com')) return jsonRes({}, 503);
+    const body = JSON.parse(init.body);
+    if (body.req?.method === 'Login') return jsonRes({ code: 0, req: { code: 104401, data: {} } });
+    if (body.req_0?.method === 'GetLoginUserInfo') {
+      return jsonRes(envelope({ info: { nick: 'Still Valid Key' } }));
+    }
+    throw new Error(`Unexpected: ${url}`);
+  };
+  assert.equal((await plugin.account()).name, 'Still Valid Key');
+  assert.equal(plugin.qqReadSession().musickey, 'Q_H_L_renewed_2');
+
+  // 6. No-WebCrypto (moejs host) fallback: QQ refresh uses ptqrshow + host.crypto.md5 for device bootstrap.
+  const oldCrypto = globalThis.crypto;
+  const sig = 'c'.repeat(64);
+  let qrShowCalls = 0;
+  storage.set('qqmusic.auth.v1', { ...legacyQQ, musickey: 'Q_H_L_moejs_old' });
+  globalThis.host.crypto.md5 = () => '0123456789abcdef0123456789abcdef';
+  respond = (url, init) => {
+    if (url.includes('ptqrshow')) {
+      qrShowCalls++;
+      return new Response(new Uint8Array([1, 2]), {
+        status: 200,
+        headers: { 'set-cookie': `qrsig=${sig}; Domain=.ptlogin2.qq.com; Path=/` },
+      });
+    }
+    if (url.includes('api.tencentmusic.com')) {
+      return jsonRes({ data: JSON.stringify({ data: { q16: 'q16_moejs', q36: 'q36_moejs' } }) });
+    }
+    const body = JSON.parse(init.body);
+    if (body.req_0?.method === 'GetSession') return jsonRes(envelope({ session: { uid: 'mu', sid: 'ms' } }));
+    if (body.req?.method === 'Login') {
+      return jsonRes({ code: 0, req: { code: 0, data: { musicid: 123456, musickey: 'Q_H_L_moejs_new', loginType: 2 } } });
+    }
+    if (body.req_0?.method === 'GetLoginUserInfo') return jsonRes(envelope({ info: { nick: 'MoeJS User' } }));
+    throw new Error(`Unexpected: ${url}`);
+  };
+  try {
+    Object.defineProperty(globalThis, 'crypto', { value: undefined, configurable: true });
+    assert.equal((await plugin.account()).name, 'MoeJS User');
+    assert.equal(qrShowCalls, 1);
+    assert.equal(plugin.qqReadSession().musickey, 'Q_H_L_moejs_new');
+  } finally {
+    Object.defineProperty(globalThis, 'crypto', { value: oldCrypto, configurable: true });
+  }
 });

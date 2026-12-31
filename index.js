@@ -1,5 +1,5 @@
 import { qqSignIn } from './auth-qq.js';
-import { wechatSignIn, wechatDeviceComm, refreshWechatSession } from './auth-wechat.js';
+import { wechatSignIn, wechatDeviceComm, refreshSession } from './auth-wechat.js';
 import { decodeQR } from './qr.js';
 import { wechatRandom, wechatCookieFetch } from './wechat-host.js';
 import { decodeQRC as rawDecodeQRC, parseQRC, attachLyricTranslations, decodeBase64UTF8, decodeEntities } from './qrc.js';
@@ -56,7 +56,10 @@ const SUGGEST_TTL_MS = 30 * 1000;
 const SUGGEST_CACHE_LIMIT = 64;
 
 const qqAuthStorageKey = 'qqmusic.auth.v1';
+const qqProfileStorageKey = 'qqmusic.profile.v1';
 const qqRecentStorageKey = 'qqmusic.recent.v1';
+const AUTH_FETCH_TIMEOUT_MS = 10 * 1000;
+const ACCOUNT_RETRY_DELAY_MS = 250;
 const RECENT_TRACK_LIMIT = 50;
 const trackSnapshotCache = new Map();
 const TRACK_SNAPSHOT_LIMIT = 200;
@@ -100,24 +103,44 @@ function translate(text) {
 }
 
 function isCredentialRejection(error) {
-  return Boolean(error && error.qqGlobalCode === 0 && [1000, 104400, 104401].includes(error.qqCode));
+  return Boolean(error && !error.isBootstrapError && error.qqGlobalCode === 0 && [1000, 104400, 104401].includes(error.qqCode));
 }
 
-function canRefreshWechat(session) {
-  return Boolean(session && session.loginType === 1 && (session.refresh_key || session.refresh_token) && session.device);
+function canRefreshSession(session) {
+  return Boolean(
+    session &&
+    (session.loginType === 1 || session.loginType === 2) &&
+    (session.refresh_key || session.refresh_token),
+  );
 }
 
 function isLocallyExpired(session) {
   if (!session) return false;
   const created = Number(session.musickeyCreateTime);
   const expires = Number(session.keyExpiresIn);
-  return Boolean(
-    Number.isFinite(created) &&
-    created > 0 &&
-    Number.isFinite(expires) &&
-    expires > 0 &&
-    Date.now() / 1000 >= created + expires - 60,
-  );
+  if (!Number.isFinite(created) || created <= 0 || !Number.isFinite(expires) || expires <= 0) return false;
+  const lead = Math.min(3600, Math.max(Math.min(60, Math.floor(expires / 2)), Math.floor(expires / 10)));
+  return Date.now() / 1000 >= created + expires - lead;
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = AUTH_FETCH_TIMEOUT_MS) {
+  if (options?.signal || typeof AbortController !== 'function' || !timeoutMs) {
+    return fetch(url, options);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function getDeviceRandomBytes() {
+  if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === 'function') {
+    return n => globalThis.crypto.getRandomValues(new Uint8Array(n));
+  }
+  return wechatRandom((url, opts) => fetchWithTimeout(url, opts), text => host.crypto.md5(text));
 }
 
 function qqAuthError(message, code) {
@@ -157,7 +180,7 @@ function qqAuthContext(session = qqReadSession()) {
 export { qqReadSession, qqAuthContext, qqAuthRpc };
 
 async function refreshStoredSession(prior) {
-  if (!canRefreshWechat(prior)) return null;
+  if (!canRefreshSession(prior)) return null;
   const latest = qqReadSession();
   if (!latest || latest.musicid !== prior.musicid) return null;
   // Another request already refreshed this account's session while ours was in flight.
@@ -167,7 +190,10 @@ async function refreshStoredSession(prior) {
   }
   const entry = { musicid: prior.musicid, musickey: prior.musickey, promise: null };
   entry.promise = (async () => {
-    const next = await refreshWechatSession(prior, fetch);
+    const next = await refreshSession(prior, (url, opts) => fetchWithTimeout(url, opts), {
+      getRandomBytes: getDeviceRandomBytes,
+      allowDeviceRebootstrap: true,
+    });
     const current = qqReadSession();
     // Do not overwrite if the user signed out, switched accounts, or another refresh already landed.
     if (current && current.musicid === prior.musicid && current.musickey === prior.musickey) {
@@ -185,7 +211,7 @@ async function refreshStoredSession(prior) {
 async function activeStoredSession() {
   const s = qqReadSession();
   if (!s) return null;
-  if (isLocallyExpired(s) && canRefreshWechat(s)) {
+  if (isLocallyExpired(s) && canRefreshSession(s)) {
     try {
       const refreshed = await refreshStoredSession(s);
       if (refreshed) return refreshed;
@@ -196,7 +222,7 @@ async function activeStoredSession() {
   return s;
 }
 
-async function rpcRaw(module, method, param, comm, extraHeaders = {}, extraReq = null, onExtra = null) {
+async function rpcRaw(module, method, param, comm, extraHeaders = {}, extraReq = null, onExtra = null, timeoutMs = 0) {
   const reqHeaders = {
     ...baseHeaders,
     'User-Agent': extraHeaders['User-Agent'] || WEB_UA,
@@ -205,11 +231,11 @@ async function rpcRaw(module, method, param, comm, extraHeaders = {}, extraReq =
   if (reqHeaders.Cookie === undefined || reqHeaders.Cookie === '') delete reqHeaders.Cookie;
   const payload = { comm, req_0: { module, method, param } };
   if (extraReq) payload.req_1 = extraReq;
-  const response = await fetch(API, {
+  const response = await fetchWithTimeout(API, {
     method: 'POST',
     headers: reqHeaders,
     body: JSON.stringify(payload),
-  });
+  }, timeoutMs);
   if (!response.ok) throw qqAuthError(`QQ Music HTTP ${response.status}`);
   const body = await response.json();
   if (!body || typeof body.code !== 'number' || !body.req_0 || typeof body.req_0.code !== 'number') {
@@ -295,7 +321,7 @@ async function rpc(module, method, param, comm, extraReq = null, onExtra = null)
   try {
     return await send(session);
   } catch (error) {
-    if (useAuth && session && isCredentialRejection(error) && canRefreshWechat(session)) {
+    if (useAuth && session && isCredentialRejection(error) && canRefreshSession(session)) {
       try {
         const refreshed = await refreshStoredSession(session);
         if (refreshed) return await send(refreshed);
@@ -306,7 +332,7 @@ async function rpc(module, method, param, comm, extraReq = null, onExtra = null)
 }
 
 // Explicit sessions let signIn validate before persistence.
-async function qqAuthRpc(module, method, param, explicitSession, { allowRefresh } = {}) {
+async function qqAuthRpc(module, method, param, explicitSession, { allowRefresh, timeoutMs } = {}) {
   const usingStored = explicitSession === undefined;
   let session = usingStored ? await activeStoredSession() : explicitSession;
   const stored = usingStored ? session : qqReadSession();
@@ -315,7 +341,7 @@ async function qqAuthRpc(module, method, param, explicitSession, { allowRefresh 
     // Reuse an already-refreshed stored session for the same account across multi-RPC operations.
     if (stored.musickey !== session.musickey) {
       session = stored;
-    } else if (isLocallyExpired(stored) && canRefreshWechat(stored)) {
+    } else if (isLocallyExpired(stored) && canRefreshSession(stored)) {
       try {
         const refreshed = await refreshStoredSession(stored);
         if (refreshed) session = refreshed;
@@ -326,12 +352,12 @@ async function qqAuthRpc(module, method, param, explicitSession, { allowRefresh 
   const send = s => {
     const auth = qqAuthContext(s);
     if (!auth) throw qqAuthError('Sign in to QQ Music', 'signIn');
-    return rpcRaw(module, method, param, auth.comm, { 'User-Agent': MOBILE_UA, Cookie: auth.cookie });
+    return rpcRaw(module, method, param, auth.comm, { 'User-Agent': MOBILE_UA, Cookie: auth.cookie }, null, null, timeoutMs);
   };
   try {
     return await send(session);
   } catch (error) {
-    if (canRetryStored && session && isCredentialRejection(error) && canRefreshWechat(session)) {
+    if (canRetryStored && session && isCredentialRejection(error) && canRefreshSession(session)) {
       try {
         const refreshed = await refreshStoredSession(session);
         if (refreshed) return await send(refreshed);
@@ -380,7 +406,7 @@ async function cgi(path, params) {
   try {
     return await send(session);
   } catch (error) {
-    if (session && isCredentialRejection(error) && canRefreshWechat(session)) {
+    if (session && isCredentialRejection(error) && canRefreshSession(session)) {
       try {
         const refreshed = await refreshStoredSession(session);
         if (refreshed) return await send(refreshed);
@@ -1008,8 +1034,54 @@ export async function stationNext({ id }) {
   fail('unavailable', 'Unknown station');
 }
 
-async function qqAccountFor(session) {
-  const data = await qqAuthRpc('music.UserInfo.userInfoServer', 'GetLoginUserInfo', {}, session, { allowRefresh: false });
+function saveCachedProfile(profile) {
+  if (!profile?.id) return;
+  lastAccountProfile = profile;
+  try {
+    host.storage.set(qqProfileStorageKey, profile);
+  } catch { /* Profile cache persistence is best-effort. */ }
+}
+
+function cachedProfileFor(session) {
+  if (!session) return null;
+  if (lastAccountProfile && lastAccountProfile.id === session.musicid) return lastAccountProfile;
+  try {
+    const saved = host.storage.get(qqProfileStorageKey);
+    if (saved && saved.id === session.musicid && typeof saved.name === 'string' && saved.name) {
+      const profile = {
+        id: session.musicid,
+        name: saved.name,
+        imageUrl: upgradeCover(saved.imageUrl || ''),
+        page: 'me',
+      };
+      lastAccountProfile = profile;
+      return profile;
+    }
+  } catch { /* ignore */ }
+  return {
+    id: session.musicid,
+    name: session.nick || session.musicid,
+    imageUrl: upgradeCover(session.logo || ''),
+    page: 'me',
+  };
+}
+
+function clearStoredSessionIfMatching(rejected) {
+  const current = qqReadSession();
+  // Only remove storage if the user did not sign in with a newer/different session mid-flight.
+  if (current && current.musicid === rejected.musicid && current.musickey === rejected.musickey) {
+    host.storage.remove(qqAuthStorageKey);
+    try { host.storage.remove(qqProfileStorageKey); } catch { /* ignore */ }
+    lastAccountProfile = null;
+    clearMediaCaches();
+  }
+}
+
+async function qqAccountFor(session, { persistProfile = true } = {}) {
+  const data = await qqAuthRpc('music.UserInfo.userInfoServer', 'GetLoginUserInfo', {}, session, {
+    allowRefresh: false,
+    timeoutMs: AUTH_FETCH_TIMEOUT_MS,
+  });
   if (!data.info || typeof data.info !== 'object') throw qqAuthError('QQ Music returned no account information');
   const info = data.info;
   const profile = {
@@ -1018,18 +1090,32 @@ async function qqAccountFor(session) {
     imageUrl: upgradeCover(info.headurl || info.logo || info.avatarUrl || info.avatar || ''),
     page: 'me',
   };
-  const current = qqReadSession();
-  if (current && current.musicid === session.musicid) lastAccountProfile = profile;
+  if (persistProfile) {
+    const current = qqReadSession();
+    if (current && current.musicid === session.musicid) saveCachedProfile(profile);
+  }
   return profile;
+}
+
+async function qqAccountWithTransientRetry(session) {
+  try {
+    return await qqAccountFor(session);
+  } catch (error) {
+    if (isCredentialRejection(error)) throw error;
+    await new Promise(resolve => setTimeout(resolve, ACCOUNT_RETRY_DELAY_MS));
+    const latest = qqReadSession();
+    if (!latest || latest.musicid !== session.musicid) throw error;
+    return qqAccountFor(latest);
+  }
 }
 
 export async function qqFinishSignIn(value) {
   const session = qqSession(value);
   if (!session) throw qqAuthError('QQ Music login returned an invalid credential');
-  const profile = await qqAccountFor(session);
+  const profile = await qqAccountFor(session, { persistProfile: false });
   const prev = qqReadSession();
   host.storage.set(qqAuthStorageKey, session);
-  lastAccountProfile = profile;
+  saveCachedProfile(profile);
   if (!prev || prev.musicid !== session.musicid) clearMediaCaches();
   return profile;
 }
@@ -1056,31 +1142,57 @@ export async function signIn() {
 export async function account() {
   const initial = qqReadSession();
   if (!initial) return null;
+
+  // Proactively renew locally expired QQ or WeChat sessions (coordinated via refreshInFlight
+  // with concurrent startup Home/Playlists calls) before probing GetLoginUserInfo.
+  let active = initial;
+  let alreadyRefreshed = false;
+  if (isLocallyExpired(initial) && canRefreshSession(initial)) {
+    try {
+      const refreshed = await refreshStoredSession(initial);
+      if (!refreshed) return null;
+      active = refreshed;
+      alreadyRefreshed = true;
+    } catch (refreshError) {
+      if (isCredentialRejection(refreshError)) {
+        // Refresh was rejected, but still verify the existing musickey once against
+        // GetLoginUserInfo in case of local clock skew before clearing storage.
+        alreadyRefreshed = true;
+      } else {
+        // Transient refresh failure (offline, 5xx, timeout, bootstrap error): keep stored
+        // credentials and return cached local profile so MyGo Music does not drop into a
+        // permanent signed-out state on startup.
+        const current = qqReadSession();
+        return current ? cachedProfileFor(current) : null;
+      }
+    }
+  }
+
   try {
-    return await qqAccountFor(initial);
+    return await qqAccountWithTransientRetry(active);
   } catch (error) {
     if (isCredentialRejection(error)) {
-      let rejected = initial;
-      if (canRefreshWechat(initial)) {
+      let rejected = active;
+      if (!alreadyRefreshed && canRefreshSession(active)) {
         try {
-          const refreshed = await refreshStoredSession(initial);
+          const refreshed = await refreshStoredSession(active);
           if (!refreshed) return null;
           rejected = refreshed;
-          return await qqAccountFor(refreshed);
+          return await qqAccountWithTransientRetry(refreshed);
         } catch (refreshError) {
-          if (!isCredentialRejection(refreshError)) throw refreshError;
+          if (!isCredentialRejection(refreshError)) {
+            const current = qqReadSession();
+            return current ? cachedProfileFor(current) : null;
+          }
         }
       }
-      const current = qqReadSession();
-      // Only remove storage if the user did not sign in with a newer/different session mid-flight.
-      if (current && current.musicid === rejected.musicid && current.musickey === rejected.musickey) {
-        host.storage.remove(qqAuthStorageKey);
-        lastAccountProfile = null;
-        clearMediaCaches();
-      }
+      clearStoredSessionIfMatching(rejected);
       return null;
     }
-    throw error;
+    // Transient GetLoginUserInfo failure on an unrevoked stored session: preserve the
+    // session and fall back to the cached profile so startup network blips never force re-login.
+    const current = qqReadSession();
+    return current ? cachedProfileFor(current) : null;
   }
 }
 
@@ -1099,6 +1211,7 @@ export function clearMediaCaches() {
 
 export function signOut() {
   host.storage.remove(qqAuthStorageKey);
+  try { host.storage.remove(qqProfileStorageKey); } catch { /* ignore */ }
   try { host.storage.remove(qqRecentStorageKey); } catch { /* ignore */ }
   lastAccountProfile = null;
   clearMediaCaches();
@@ -1237,7 +1350,7 @@ export async function home() {
 }
 
 export async function browse(args) {
-  return qqBrowse.browse(args, lastAccountProfile);
+  return qqBrowse.browse(args, lastAccountProfile || cachedProfileFor(qqReadSession()));
 }
 
 export const comments = qqBrowse.comments;
@@ -1269,7 +1382,7 @@ export async function recent() {
     try {
       data = await fetchCloud(session);
     } catch (error) {
-      if (isCredentialRejection(error) && canRefreshWechat(session)) {
+      if (isCredentialRejection(error) && canRefreshSession(session)) {
         const refreshed = await refreshStoredSession(session).catch(() => null);
         if (refreshed) data = await fetchCloud(refreshed);
         else throw error;
@@ -1341,7 +1454,7 @@ export async function played({ id }) {
     try {
       return await invoke(session);
     } catch (error) {
-      if (isCredentialRejection(error) && canRefreshWechat(session)) {
+      if (isCredentialRejection(error) && canRefreshSession(session)) {
         const refreshed = await refreshStoredSession(session).catch(() => null);
         if (refreshed) return invoke(refreshed);
       }
